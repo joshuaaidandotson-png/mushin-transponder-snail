@@ -16,7 +16,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from content import RULES, INFO, ROLE_MENUS, BLUE, GREEN, VIOLET, RED
+from content import RULES, INFO, ROLE_MENUS, BLUE, GREEN, VIOLET, RED, ROMAN, numerals, split_label
 
 GUILD_ID = 1567848255138566154
 CH = {
@@ -60,6 +60,13 @@ def role(guild, name):
 
 def emoji(guild, name):
     return discord.utils.get(guild.emojis, name=name)
+
+
+def rn(guild, text):
+    def look(name):
+        e = discord.utils.get(guild.emojis, name=name)
+        return str(e) if e else None
+    return numerals(text, look)
 
 
 def chan(guild, key):
@@ -115,7 +122,9 @@ class RulesSelect(discord.ui.Select):
 
     async def callback(self, inter):
         label, emo, text = RULES[self.values[0]]
-        e = embed(label, text, VIOLET, "Rules & Guidelines")
+        num, name = split_label(label)
+        head = rn(inter.guild, f"{num}. ") if num else ""
+        e = embed(f"Mushin Guild • {name}", f"### {head}{name}\n" + text, VIOLET, "Rules & Guidelines")
         em = emoji(inter.guild, emo)
         if em:
             e.set_thumbnail(url=em.url)
@@ -139,6 +148,7 @@ class AcceptButton(discord.ui.Button):
                   f"Welcome aboard, {inter.user.mention}! The server is unlocked.\n\n"
                   f"Ⅰ. Pick your roles in {roles_ch.mention}.\n"
                   f"Ⅱ. Check {info_ch.mention} for anything you need.", GREEN, "Rules & Guidelines")
+        e.description = rn(inter.guild, e.description)
         await inter.response.send_message(embed=e, ephemeral=True)
         await log(inter.guild, "Rules acknowledged", f"{inter.user.mention} received {r.mention}.", GREEN)
         await dm(inter.user, "Access Granted", "You acknowledged the Mushin rules and received **Mushin Guild**. "
@@ -247,7 +257,7 @@ class InfoSelect(discord.ui.Select):
         mentor = role(g, "Mentor")
         text = text.replace("{leaders}", "\n".join(leaders) or "To be announced.")
         text = text.replace("{mentor}", mentor.mention if mentor else "Mentor")
-        e = embed(title, text, color, "Information Desk")
+        e = embed(title, rn(g, text), color, "Information Desk")
         em = emoji(g, emo)
         if em:
             e.set_thumbnail(url=em.url)
@@ -407,14 +417,14 @@ async def on_member_join(m: discord.Member):
             f"to be, and for dreams to be achieved within the seas of RELL.\n\n"
             f"**Guild Access**\n"
             f"Ⅰ. Go to {rules.mention} to read our guidelines and rules.\n"
-            f"Ⅱ. Once you understand them, press **I Accept** to receive guild access.\n"
+            f"Ⅱ. Once you understand them, press **I Acknowledge** to receive guild access.\n"
             f"Ⅲ. Customize your roles in {roles_ch.mention} and check {info.mention} for anything you need.\n\n"
             f"Thanks for joining our journey!")
-    e = discord.Embed(title="無心 • Welcome to Mushin", description=desc, color=VIOLET)
+    e = discord.Embed(title="無心 • Welcome to Mushin", description=rn(m.guild, desc), color=VIOLET)
     e.set_thumbnail(url=m.display_avatar.url)
-    e.set_image(url="attachment://banner_welcome.jpg")
+    e.set_image(url="attachment://banner_welcome.png")
     e.set_footer(text=f"Mushin Guild • {stamp()}")
-    f = discord.File(os.path.join(HERE, "banner_welcome.jpg"), filename="banner_welcome.jpg")
+    f = discord.File(os.path.join(HERE, "banner_welcome.png"), filename="banner_welcome.png")
     await c.send(content=m.mention, embed=e, file=f, allowed_mentions=discord.AllowedMentions(users=True))
 
 

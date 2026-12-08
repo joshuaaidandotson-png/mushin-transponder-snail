@@ -74,8 +74,7 @@ INFO_INTRO = (
     "Welcome to the Mushin Guild's Information Desk! Joining a new guild can be hectic, confusing and "
     "intimidating, so we built this panel to help you around the server and the game. It's updated "
     "frequently by the President, so if you ever spot something incorrect, let someone know and it'll be "
-    "fixed by the next time you check. We hope it serves you well in your adventures in the seas of RELL!\n\n"
-    "🔵 Blue sections cover Mushin  ・  🟢 Green sections cover RELL Seas"
+    "fixed by the next time you check. We hope it serves you well in your adventures in the seas of RELL!"
 )
 
 # key: (label, emoji_name, color, title, text). "{leaders}" is filled live by the bot.
@@ -141,3 +140,22 @@ ROLE_MENUS = {
     "pings": ("鈴 Pings & Mentions", "🔔", ["[🔔] Rell Updates", "[🔔] Trades & Deals", "[🔔] Raids & Bosses",
                                        "[🔔] Training Sessions", "[🔔] Events & Gamenights", "[🔔] Wars & Battles"], 6),
 }
+
+
+ROMAN = "ⅠⅡⅢⅣⅤⅥⅦⅧⅨⅩ"
+_RN_RE = __import__("re").compile("([" + ROMAN + "])\\.")
+
+
+def numerals(text, lookup):
+    """Swap Ⅰ. Ⅱ. … for the server's rn_1 … rn_10 custom numeral emojis. lookup(name) -> '<:name:id>' or None."""
+    def sub(m):
+        e = lookup(f"rn_{ROMAN.index(m.group(1)) + 1}")
+        return e if e else m.group(0)
+    return _RN_RE.sub(sub, text)
+
+
+def split_label(label):
+    """'Ⅰ. Conduct' -> ('Ⅰ', 'Conduct')"""
+    if label[:1] in ROMAN and label[1:3] == ". ":
+        return label[0], label[3:]
+    return None, label
