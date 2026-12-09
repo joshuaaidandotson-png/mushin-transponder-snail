@@ -1,22 +1,23 @@
 """Transponder Snail — Mushin Guild bot (RELL Seas).
 
-Runs the Mushin [RS] server: rules access panel, role menus, information desk,
-welcome messages, auto-moderation, and /ally, /kos, /order.
-Token comes from the DISCORD_TOKEN environment variable.
+Rules panel buttons, the I Acknowledge and Join Mushin reaction roles, role pickers, the information desk,
+welcome messages, ally/enemy panels, RELL update pings, auto-moderation, and /ally, /kos, /order, /unwarn.
+Panels are posted once over the REST API; every button here is a persistent dynamic item, so they keep
+working across restarts. Token comes from the DISCORD_TOKEN environment variable.
 """
 import os
 import re
 import json
 import time
+import asyncio
 import datetime as dt
 from collections import defaultdict, deque
-from zoneinfo import ZoneInfo
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
-from content import RULES, INFO, ROLE_MENUS, BLUE, GREEN, VIOLET, RED, ROMAN, numerals, split_label
+import content as C
 
 GUILD_ID = 1567848255138566154
 CH = {
@@ -28,61 +29,49 @@ CH = {
     "allies": 1571648387730636851,
     "enemies": 1571648407087612005,
     "orders": 1579775316732149770,
+    "rell_updates": 1571648350120443904,
+    "logs": 1571649049138954260,  # 審・void-century
 }
-MODLOG_NAME = "録・mod-logs"
-TZ = ZoneInfo("America/Chicago")
-HERE = os.path.dirname(os.path.abspath(__file__))
-STATE_FILE = os.path.join(HERE, "state.json")
-
-STAFF_ROLES = {"President", "Vice-President", "Quorum", "Executive", "[+] Guild Administrator"}
+KEY_ROLE = "Mushin Key"
+RELL_PING_ROLE = "[🔔] Rell Updates"
+ALLY_REP_ROLE = "Allied Representative"
+RANKS = ["Associate", "Agent", "Enforcer", "Trustee", "Executive", "Quorum", "Vice-President", "President"]
 LEADER_ROLES = ["President", "Vice-President", "Quorum"]
+STAFF_ROLES = {"President", "Vice-President", "Quorum", "Executive", "[+] Guild Administrator"}
+HERE = os.path.dirname(os.path.abspath(__file__))
+WELCOME_BANNER = "banner_welcome.png"
+ORDERS_ICON = "icon_orders.png"
+STATE_FILE = os.path.join(HERE, "state.json")
+NO_PINGS = discord.AllowedMentions.none()
 
-intents = discord.Intents.default()
-intents.members = True
-intents.message_content = True
-bot = commands.Bot(command_prefix="§", intents=intents, help_command=None)
+intents = discord.Intents.default()  # includes guild reactions
+intents.members = True               # welcome, reaction roles on uncached members
+intents.message_content = True       # auto-moderation
+bot = commands.Bot(command_prefix=commands.when_mentioned, intents=intents, help_command=None)
 
 
 # ───────────────────────── helpers ─────────────────────────
-def stamp():
-    return dt.datetime.now(TZ).strftime("%m/%d/%y — %H:%M")
-
-
-def embed(title, desc, color=VIOLET, footer="Mushin Guild"):
+def embed(title=None, desc=None, kind="Guild", color=C.BLUE, author=None):
     e = discord.Embed(title=title, description=desc, color=color)
-    e.set_footer(text=f"Mushin Guild • {footer} • {stamp()}")
+    if author:
+        e.set_author(name=author)
+    e.set_footer(text=C.footer(kind))
     return e
 
 
 def role(guild, name):
-    return discord.utils.find(lambda r: r.name == name, guild.roles)
-
-
-def emoji(guild, name):
-    return discord.utils.get(guild.emojis, name=name)
-
-
-def rn(guild, text):
-    def look(name):
-        e = discord.utils.get(guild.emojis, name=name)
-        return str(e) if e else None
-    return numerals(text, look)
+    return discord.utils.get(guild.roles, name=name)
 
 
 def chan(guild, key):
     return guild.get_channel(CH[key])
 
 
-def modlog(guild):
-    return discord.utils.get(guild.text_channels, name=MODLOG_NAME)
-
-
 def is_staff(member):
     if not isinstance(member, discord.Member):
         return False
-    if member.guild_permissions.administrator or member.guild_permissions.moderate_members:
-        return True
-    return any(r.name in STAFF_ROLES for r in member.roles)
+    p = member.guild_permissions
+    return p.administrator or p.moderate_members or any(r.name in STAFF_ROLES for r in member.roles)
 
 
 def rank_at_least(min_role):
@@ -93,6 +82,26 @@ def rank_at_least(min_role):
         await inter.response.send_message(f"You need {min_role} or higher for this.", ephemeral=True)
         return False
     return app_commands.check(predicate)
+
+
+async def log(guild, title, desc, color=C.BLUE, fields=()):
+    c = chan(guild, "logs")
+    if not c:
+        return None
+    e = embed(title, desc, "Logs", color)
+    for n, v in fields:
+        e.add_field(name=n, value=v[:1024] or "—", inline=False)
+    try:
+        return await c.send(embed=e, allowed_mentions=NO_PINGS)
+    except discord.HTTPException:
+        return None
+
+
+async def dm(user, title, text, kind):
+    try:
+        await user.send(embed=embed(title, text, kind))
+    except discord.HTTPException:
+        pass
 
 
 def load_state():
@@ -114,169 +123,359 @@ def save_state(s):
 STATE = load_state()
 
 
-# ───────────────────────── rules panel ─────────────────────────
-class RulesSelect(discord.ui.Select):
-    def __init__(self):
-        super().__init__(placeholder="📜 Read a rules section…", custom_id="mushin:rules",
-                         options=[discord.SelectOption(label=v[0], value=k) for k, v in RULES.items()])
-
-    async def callback(self, inter):
-        label, emo, text = RULES[self.values[0]]
-        num, name = split_label(label)
-        head = rn(inter.guild, f"{num}. ") if num else ""
-        e = embed(f"Mushin Guild • {name}", f"### {head}{name}\n" + text, VIOLET, "Rules & Guidelines")
-        em = emoji(inter.guild, emo)
-        if em:
-            e.set_thumbnail(url=em.url)
-        await inter.response.send_message(embed=e, ephemeral=True)
-
-
-class AcceptButton(discord.ui.Button):
-    def __init__(self):
-        super().__init__(label="I Acknowledge", style=discord.ButtonStyle.success, emoji="📜",
-                         custom_id="mushin:accept")
-
-    async def callback(self, inter):
-        r = role(inter.guild, "Mushin Guild")
-        if r is None:
-            return await inter.response.send_message("The Mushin Guild role is missing. Tell staff.", ephemeral=True)
-        if r in inter.user.roles:
-            return await inter.response.send_message("You already have access. Welcome back!", ephemeral=True)
-        await inter.user.add_roles(r, reason="Accepted the rules")
-        roles_ch, info_ch = chan(inter.guild, "roles"), chan(inter.guild, "info")
-        e = embed("Access Granted",
-                  f"Welcome aboard, {inter.user.mention}! The server is unlocked.\n\n"
-                  f"Ⅰ. Pick your roles in {roles_ch.mention}.\n"
-                  f"Ⅱ. Check {info_ch.mention} for anything you need.", GREEN, "Rules & Guidelines")
-        e.description = rn(inter.guild, e.description)
-        await inter.response.send_message(embed=e, ephemeral=True)
-        await log(inter.guild, "Rules acknowledged", f"{inter.user.mention} received {r.mention}.", GREEN)
-        await dm(inter.user, "Access Granted", "You acknowledged the Mushin rules and received **Mushin Guild**. "
-                 "The rest of the server is unlocked. Join the guild in 申・apply!")
-
-
-async def dm(user, title, text):
-    try:
-        await user.send(embed=embed(title, text, VIOLET, "Transponder Snail"))
-    except discord.HTTPException:
-        pass
-
-
-class JoinButton(discord.ui.Button):
-    def __init__(self):
-        super().__init__(label="Join Mushin Guild", style=discord.ButtonStyle.primary, emoji="🐉",
-                         custom_id="mushin:join")
-
-    async def callback(self, inter):
-        g, m = inter.guild, inter.user
-        gate, start = role(g, "Mushin Guild"), role(g, "Associate")
-        if gate and gate not in m.roles:
-            return await inter.response.send_message(
-                f"Acknowledge the rules in {chan(g, 'rules').mention} first.", ephemeral=True)
-        ranks = [role(g, n) for n in ["Associate", "Agent", "Enforcer", "Trustee", "Executive", "Quorum",
-                                      "Vice-President", "President"]]
-        if any(r in m.roles for r in ranks if r):
-            return await inter.response.send_message("You're already a member of Mushin!", ephemeral=True)
-        await m.add_roles(start, reason="Joined Mushin Guild")
-        tr = role(g, "Traveler")
-        if tr and tr in m.roles:
-            await m.remove_roles(tr, reason="Joined Mushin Guild")
-        await inter.response.send_message(embed=embed(
-            "Welcome to Mushin!", f"You're now an {start.mention}. The Guild channels are unlocked. "
-            "Attend trainings and events and answer orders to rank up!", GREEN, "Joining Mushin"), ephemeral=True)
-        await log(g, "New guild member", f"{m.mention} joined Mushin as {start.mention}.", GREEN)
-        await dm(m, "Welcome to Mushin!", "You joined the Mushin Guild as **Associate**. Have fun and rank up quickly!")
-
-
-class JoinView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
-        self.add_item(JoinButton())
-
-
-class RulesView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
-        self.add_item(RulesSelect())
-        self.add_item(AcceptButton())
-
-
-# ───────────────────────── role menus ─────────────────────────
-class RoleMenu(discord.ui.Select):
+# ───────────────────────── rules 規 ─────────────────────────
+class RuleButton(discord.ui.DynamicItem[discord.ui.Button], template=r"mushin:rule:(?P<key>\w+)"):
     def __init__(self, key):
-        ph, emo, names, mx = ROLE_MENUS[key]
-        super().__init__(placeholder=ph, min_values=0, max_values=mx, custom_id=f"mushin:roles:{key}",
-                         options=[discord.SelectOption(label=n, value=n) for n in names])
-        self.names = names
+        super().__init__(discord.ui.Button(label=C.RULES.get(key, (key,))[0], style=discord.ButtonStyle.primary,
+                                           custom_id=f"mushin:rule:{key}"))
+        self.key = key
+
+    @classmethod
+    async def from_custom_id(cls, inter, item, match):
+        return cls(match["key"])
+
+    async def callback(self, inter):
+        if self.key not in C.RULES:
+            return await inter.response.send_message("That section no longer exists.", ephemeral=True)
+        _, title, lines = C.RULES[self.key]
+        e = embed(f"__{title}__", C.bullets(lines), "Rules", author=C.RULES_AUTHOR)
+        await inter.response.send_message(embed=e, ephemeral=True)
+
+
+# ───────────────────────── reaction roles (I Acknowledge, Join Mushin) ─────────────────────────
+REACT_CACHE = {}  # message id -> (kind, {emoji the bot itself reacted with})
+
+
+async def reaction_kind(payload):
+    if payload.guild_id != GUILD_ID or payload.user_id == bot.user.id:
+        return None
+    if payload.channel_id not in (CH["rules"], CH["apply"]):
+        return None
+    hit = REACT_CACHE.get(payload.message_id)
+    if hit is None:
+        try:
+            msg = await bot.get_channel(payload.channel_id).fetch_message(payload.message_id)
+        except discord.HTTPException:
+            return None
+        kind = None
+        if msg.author.id == bot.user.id and msg.embeds:
+            kind = {C.ACK_TITLE: "ack", C.APPLY_TITLE: "join"}.get(msg.embeds[0].title)
+        hit = (kind, {str(r.emoji) for r in msg.reactions if r.me})
+        REACT_CACHE[payload.message_id] = hit
+    kind, emojis = hit
+    return kind if kind and str(payload.emoji) in emojis else None
+
+
+async def get_member(guild, uid):
+    m = guild.get_member(uid)
+    if m is None:
+        try:
+            m = await guild.fetch_member(uid)
+        except discord.HTTPException:
+            return None
+    return m
+
+
+@bot.event
+async def on_raw_reaction_add(payload):
+    kind = await reaction_kind(payload)
+    if not kind:
+        return
+    g = bot.get_guild(payload.guild_id)
+    m = payload.member or await get_member(g, payload.user_id)
+    if m is None or m.bot:
+        return
+    key = role(g, KEY_ROLE)
+    if kind == "ack":
+        if key and key not in m.roles:
+            await m.add_roles(key, reason="Acknowledged the rules")
+            await log(g, "Rules acknowledged", f"{m.mention} received {key.mention}.")
+        return
+    # join
+    if key and key not in m.roles:
+        try:
+            await bot.get_channel(payload.channel_id).get_partial_message(payload.message_id).remove_reaction(
+                payload.emoji, m)
+        except discord.HTTPException:
+            pass
+        return
+    if any(r.name in RANKS for r in m.roles):
+        return
+    assoc = role(g, "Associate")
+    if assoc:
+        await m.add_roles(assoc, reason="Joined Mushin")
+    trav = role(g, "Traveler")
+    if trav and trav in m.roles:
+        await m.remove_roles(trav, reason="Joined Mushin")
+    await log(g, "New guild member", f"{m.mention} joined Mushin as {assoc.mention if assoc else 'Associate'}.")
+
+
+@bot.event
+async def on_raw_reaction_remove(payload):
+    if await reaction_kind(payload) != "ack":
+        return  # removing the Join Mushin reaction never takes a rank away
+    g = bot.get_guild(payload.guild_id)
+    m = await get_member(g, payload.user_id)
+    key = role(g, KEY_ROLE)
+    if m and key and key in m.roles:
+        await m.remove_roles(key, reason="Removed rules acknowledgment")
+        await log(g, "Rules acknowledgment removed", f"{m.mention} lost {key.mention}.")
+
+
+# ───────────────────────── roles 選 ─────────────────────────
+def category_roles(guild, key):
+    """Roles sitting under the category's divider role, top to bottom."""
+    label = C.ROLE_CATS[key][1]
+    ordered = sorted(guild.roles, key=lambda r: -r.position)
+    out, inside = [], False
+    for r in ordered:
+        if r.name.startswith("━"):
+            if inside:
+                break
+            inside = label in r.name
+        elif inside and not r.managed:
+            out.append(r)
+    return out
+
+
+class RoleCatButton(discord.ui.DynamicItem[discord.ui.Button], template=r"mushin:rc:(?P<key>\w+):(?P<mx>\d+)"):
+    def __init__(self, key, mx):
+        super().__init__(discord.ui.Button(label=C.ROLE_CATS.get(key, (key,))[0], style=discord.ButtonStyle.primary,
+                                           custom_id=f"mushin:rc:{key}:{mx}"))
+        self.key, self.mx = key, int(mx)
+
+    @classmethod
+    async def from_custom_id(cls, inter, item, match):
+        return cls(match["key"], match["mx"])
+
+    async def callback(self, inter):
+        if self.key not in C.ROLE_CATS:
+            return await inter.response.send_message("That category no longer exists.", ephemeral=True)
+        roles = category_roles(inter.guild, self.key)[:25]
+        if not roles:
+            return await inter.response.send_message("No roles in this category yet.", ephemeral=True)
+        mx = min(self.mx or len(roles), len(roles))
+        sel = discord.ui.Select(custom_id=f"mushin:rs:{self.key}:{self.mx}", min_values=0, max_values=mx,
+                                placeholder=C.ROLE_CATS[self.key][0],
+                                options=[discord.SelectOption(label=r.name, value=str(r.id), default=r in inter.user.roles)
+                                         for r in roles])
+        view = discord.ui.View(timeout=None)
+        view.add_item(RoleSelect(self.key, self.mx, sel))
+        note = "pick one" if mx == 1 else f"up to {mx}" if self.mx else "pick any"
+        e = embed(f"{C.ROLE_CATS[self.key][0]} • 選", f"• {note.capitalize()}. Clear the menu to remove them all.", "Roles")
+        await inter.response.send_message(embed=e, view=view, ephemeral=True)
+
+
+class RoleSelect(discord.ui.DynamicItem[discord.ui.Select], template=r"mushin:rs:(?P<key>\w+):(?P<mx>\d+)"):
+    def __init__(self, key, mx, select=None):
+        super().__init__(select or discord.ui.Select(custom_id=f"mushin:rs:{key}:{mx}"))
+        self.key = key
+
+    @classmethod
+    async def from_custom_id(cls, inter, item, match):
+        return cls(match["key"], match["mx"])
 
     async def callback(self, inter):
         g, m = inter.guild, inter.user
-        want = {role(g, n) for n in self.values} - {None}
-        group = {role(g, n) for n in self.names} - {None}
-        remove = [r for r in group - want if r in m.roles]
-        add = [r for r in want if r not in m.roles]
+        group = category_roles(g, self.key) if self.key in C.ROLE_CATS else []
+        want = {int(v) for v in (inter.data or {}).get("values", [])}
+        add = [r for r in group if r.id in want and r not in m.roles]
+        remove = [r for r in group if r.id not in want and r in m.roles]
         if remove:
-            await m.remove_roles(*remove, reason="Role menu")
+            await m.remove_roles(*remove, reason="Role picker")
         if add:
-            await m.add_roles(*add, reason="Role menu")
-        picked = ", ".join(self.values) if self.values else "none"
-        await inter.response.send_message(f"✅ Updated: {picked}", ephemeral=True)
+            await m.add_roles(*add, reason="Role picker")
+        now = [r.name for r in group if r.id in want]
+        e = embed(f"{C.ROLE_CATS.get(self.key, (self.key,))[0]} • 選",
+                  "• Updated: " + (", ".join(now) if now else "none"), "Roles")
+        await inter.response.edit_message(embed=e, view=None)
         if add or remove:
-            lines = [f"➕ **{r.name}**" for r in add] + [f"➖ {r.name}" for r in remove]
-            await dm(m, "Roles Updated", "\n".join(lines) + "\n\nChange them anytime in 選・roles.")
+            lines = [f"• Added **{r.name}**" for r in add] + [f"• Removed **{r.name}**" for r in remove]
+            await dm(m, "Roles Updated", "\n".join(lines) + "\n\nChange them anytime in 選・roles.", "Roles")
 
 
-class RolesView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
-        for k in ["faction", "style", "weapon", "jobs", "type"]:
-            self.add_item(RoleMenu(k))
+# ───────────────────────── information 報 ─────────────────────────
+class InfoButton(discord.ui.DynamicItem[discord.ui.Button], template=r"mushin:info:(?P<key>\w+)"):
+    def __init__(self, key):
+        sec = C.INFO.get(key, (key, C.BLUE))
+        style = discord.ButtonStyle.success if sec[1] == C.GREEN else discord.ButtonStyle.primary
+        super().__init__(discord.ui.Button(label=sec[0], style=style, custom_id=f"mushin:info:{key}"))
+        self.key = key
 
-
-class PingsView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
-        for k in ["platform", "region", "pings"]:
-            self.add_item(RoleMenu(k))
-
-
-# ───────────────────────── information desk ─────────────────────────
-class InfoSelect(discord.ui.Select):
-    def __init__(self):
-        super().__init__(placeholder="📖 Open a section…", custom_id="mushin:info",
-                         options=[discord.SelectOption(label=v[0], value=k) for k, v in INFO.items()])
+    @classmethod
+    async def from_custom_id(cls, inter, item, match):
+        return cls(match["key"])
 
     async def callback(self, inter):
-        label, emo, color, title, text = INFO[self.values[0]]
+        if self.key not in C.INFO:
+            return await inter.response.send_message("That section no longer exists.", ephemeral=True)
+        _, color, title, lines = C.INFO[self.key]
         g = inter.guild
         leaders = []
-        for rn in LEADER_ROLES:
-            r = role(g, rn)
+        for rname in LEADER_ROLES:
+            r = role(g, rname)
             if r and r.members:
-                leaders.append(f"**{rn}**: " + ", ".join(m.mention for m in r.members))
+                leaders.append(f"  {rname}: " + ", ".join(x.mention for x in r.members))
         mentor = role(g, "Mentor")
-        text = text.replace("{leaders}", "\n".join(leaders) or "To be announced.")
+        text = C.bullets(lines).replace("{leaders}", "\n".join(leaders) or "  To be announced.")
         text = text.replace("{mentor}", mentor.mention if mentor else "Mentor")
-        e = embed(title, rn(g, text), color, "Information Desk")
-        em = emoji(g, emo)
-        if em:
-            e.set_thumbnail(url=em.url)
-        await inter.response.send_message(embed=e, ephemeral=True)
+        e = embed(f"__{title}__", text, "Information", color, author=C.INFO_AUTHOR)
+        await inter.response.send_message(embed=e, ephemeral=True, allowed_mentions=NO_PINGS)
 
 
-class InfoView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
-        self.add_item(InfoSelect())
+# ───────────────────────── allies 友 / enemies 敵 ─────────────────────────
+LISTS = {
+    "allies": (C.ALLIES_TITLE, C.ALLIES_LIST, discord.ButtonStyle.primary, "Allies"),
+    "enemies": (C.ENEMIES_TITLE, C.ENEMIES_LIST, discord.ButtonStyle.danger, "Enemies"),
+}
 
 
-# ───────────────────────── orders ─────────────────────────
+class EntryButton(discord.ui.DynamicItem[discord.ui.Button], template=r"mushin:entry:(?P<kind>allies|enemies):(?P<log>\d+)"):
+    def __init__(self, kind, log_id, label="Entry"):
+        super().__init__(discord.ui.Button(label=label[:80], style=LISTS[kind][2],
+                                           custom_id=f"mushin:entry:{kind}:{log_id}"))
+        self.kind, self.log_id = kind, int(log_id)
+
+    @classmethod
+    async def from_custom_id(cls, inter, item, match):
+        return cls(match["kind"], match["log"], item.label or "Entry")
+
+    async def callback(self, inter):
+        try:
+            src = await chan(inter.guild, "logs").fetch_message(self.log_id)
+            data = src.embeds[0]
+        except (discord.HTTPException, IndexError, AttributeError):
+            return await inter.response.send_message("The details for this entry are missing. Ask staff.",
+                                                     ephemeral=True)
+        e = embed(self.item.label, None, LISTS[self.kind][3], author=LISTS[self.kind][0].split(" • ")[0])
+        for f in data.fields:
+            e.add_field(name=f.name, value=f.value, inline=False)
+        await inter.response.send_message(embed=e, ephemeral=True, allowed_mentions=NO_PINGS)
+
+
+async def find_panel(channel, title):
+    async for msg in channel.history(limit=50):
+        if msg.author.id == bot.user.id and msg.embeds and msg.embeds[0].title == title:
+            return msg
+    return None
+
+
+async def update_list(guild, kind, name, add_log_id=None):
+    """Add (add_log_id set) or remove an entry on the panel. Returns (ok, message, removed_log_id)."""
+    title, heading, _, _ = LISTS[kind]
+    panel = await find_panel(chan(guild, kind), title)
+    if panel is None:
+        return False, "Couldn't find the panel.", None
+    entries = []  # (label, log id)
+    for row in panel.components:
+        for c in getattr(row, "children", []):
+            m = re.fullmatch(r"mushin:entry:\w+:(\d+)", c.custom_id or "")
+            if m:
+                entries.append((c.label, int(m[1])))
+    match = next((x for x in entries if x[0].lower() == name.lower()[:80]), None)
+    removed = None
+    if add_log_id:
+        if match:
+            return False, f"**{name}** is already listed.", None
+        if len(entries) >= 25:
+            return False, "The panel is full (25 entries). Remove one first.", None
+        entries.append((name[:80], add_log_id))
+    else:
+        if not match:
+            return False, f"**{name}** isn't on the list.", None
+        entries.remove(match)
+        removed = match[1]
+    e = panel.embeds[0]
+    if panel.attachments:
+        e.set_image(url=f"attachment://{panel.attachments[0].filename}")
+    base = (e.description or "").split(f"\n\n**{heading}**\n")[0]
+    e.description = base + f"\n\n**{heading}**\n" + ("\n".join(f"• {lbl}" for lbl, _ in entries) or "• N/A")
+    view = discord.ui.View(timeout=None)
+    for lbl, lid in entries:
+        view.add_item(EntryButton(kind, lid, lbl))
+    await panel.edit(embed=e, view=view, attachments=panel.attachments)
+    return True, "", removed
+
+
+async def rep_members(guild, text):
+    out = []
+    for uid in {int(x) for x in re.findall(r"<@!?(\d+)>", text or "")}:
+        m = await get_member(guild, uid)
+        if m:
+            out.append(m)
+    return out
+
+
+@bot.tree.command(name="ally", description="Add or remove an allied guild on the allies panel")
+@app_commands.describe(action="Add or remove", guild="Guild or group name", details="Guild details",
+                       representatives="Their representatives (mention them)")
+@app_commands.choices(action=[app_commands.Choice(name="add", value="add"),
+                              app_commands.Choice(name="remove", value="remove")])
+@rank_at_least("Quorum")
+async def ally(inter: discord.Interaction, action: app_commands.Choice[str], guild: str,
+               details: str = "", representatives: str = ""):
+    await inter.response.defer(ephemeral=True)
+    g, rep = inter.guild, role(inter.guild, ALLY_REP_ROLE)
+    if action.value == "add":
+        src = await log(g, f"Ally added • {guild}", f"By {inter.user.mention}", C.BLUE,
+                        [("Details", details or "—"), ("Representatives", representatives or "—")])
+        if src is None:
+            return await inter.followup.send("Couldn't write the entry to the log channel.", ephemeral=True)
+        ok, msg, _ = await update_list(g, "allies", guild, src.id)
+        if ok and rep:
+            for m in await rep_members(g, representatives):
+                await m.add_roles(rep, reason=f"Ally representative for {guild}")
+    else:
+        ok, msg, old = await update_list(g, "allies", guild)
+        if ok:
+            reps = ""
+            try:
+                src = await chan(g, "logs").fetch_message(old)
+                reps = next((f.value for f in src.embeds[0].fields if f.name == "Representatives"), "")
+            except (discord.HTTPException, IndexError):
+                pass
+            if rep:
+                for m in await rep_members(g, reps):
+                    await m.remove_roles(rep, reason=f"Alliance with {guild} removed")
+            await log(g, f"Ally removed • {guild}", f"By {inter.user.mention}")
+    c = chan(g, "allies")
+    await inter.followup.send(f"**{guild}** {'added to' if action.value == 'add' else 'removed from'} {c.mention}."
+                              if ok else msg, ephemeral=True)
+
+
+@bot.tree.command(name="kos", description="Add or remove a Kill-on-Sight target on the enemies panel")
+@app_commands.describe(action="Add or remove", target="Player, crew or organization", details="Why they're KoS",
+                       representatives="Their representatives or members", bounty="Optional bounty for proof of kill")
+@app_commands.choices(action=[app_commands.Choice(name="add", value="add"),
+                              app_commands.Choice(name="remove", value="remove")])
+@rank_at_least("Executive")
+async def kos(inter: discord.Interaction, action: app_commands.Choice[str], target: str, details: str = "",
+              representatives: str = "", bounty: str = ""):
+    await inter.response.defer(ephemeral=True)
+    g = inter.guild
+    if action.value == "add":
+        fields = [("Details", details or "—"), ("Representatives", representatives or "—")]
+        if bounty:
+            fields.append(("Bounty", bounty))
+        src = await log(g, f"KoS added • {target}", f"By {inter.user.mention}", 0xE5484D, fields)
+        if src is None:
+            return await inter.followup.send("Couldn't write the entry to the log channel.", ephemeral=True)
+        ok, msg, _ = await update_list(g, "enemies", target, src.id)
+    else:
+        ok, msg, _ = await update_list(g, "enemies", target)
+        if ok:
+            await log(g, f"KoS removed • {target}", f"By {inter.user.mention}")
+    c = chan(g, "enemies")
+    await inter.followup.send(f"**{target}** {'added to' if action.value == 'add' else 'removed from'} {c.mention}."
+                              if ok else msg, ephemeral=True)
+
+
+# ───────────────────────── orders 命 ─────────────────────────
 class OrderView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="Acknowledge", style=discord.ButtonStyle.primary, emoji="🫡",
-                       custom_id="mushin:order_ack")
+    @discord.ui.button(label="Acknowledge", style=discord.ButtonStyle.primary, custom_id="mushin:order_ack")
     async def ack(self, inter, button):
         e = inter.message.embeds[0]
         field = next((f for f in e.fields if f.name.startswith("Acknowledged")), None)
@@ -286,7 +485,45 @@ class OrderView(discord.ui.View):
         current.append(inter.user.mention)
         e.clear_fields()
         e.add_field(name=f"Acknowledged ({len(current)})", value=", ".join(current)[:1024], inline=False)
+        if inter.message.attachments:
+            e.set_thumbnail(url=f"attachment://{inter.message.attachments[0].filename}")
         await inter.response.edit_message(embed=e)
+
+
+@bot.tree.command(name="order", description="Issue an order to guild members")
+@app_commands.describe(request="What you're requesting from Mushin (what, where, when)")
+@rank_at_least("Executive")
+async def order(inter: discord.Interaction, request: str):
+    c = chan(inter.guild, "orders")
+    e = embed("Order • 命", f"{inter.user.mention} has requested **{request}** from Mushin!", "Orders")
+    e.set_thumbnail(url=f"attachment://{ORDERS_ICON}")
+    e.add_field(name="Acknowledged (0)", value="—", inline=False)
+    f = discord.File(os.path.join(HERE, ORDERS_ICON), filename=ORDERS_ICON)
+    await c.send(content="@here", embed=e, file=f, view=OrderView(),
+                 allowed_mentions=discord.AllowedMentions(everyone=True, users=False, roles=False))
+    await inter.response.send_message(f"Order posted in {c.mention}.", ephemeral=True)
+    await log(inter.guild, "Order issued", f"{inter.user.mention}: {request}")
+
+
+@bot.tree.command(name="unwarn", description="Clear a member's AutoMod strikes")
+@rank_at_least("Executive")
+async def unwarn(inter: discord.Interaction, member: discord.Member):
+    STATE["warns"].pop(str(member.id), None)
+    save_state(STATE)
+    await inter.response.send_message(f"Cleared AutoMod strikes for {member.mention}.", ephemeral=True)
+
+
+# ───────────────────────── RELL update pings ─────────────────────────
+async def rell_ping(msg):
+    r = role(msg.guild, RELL_PING_ROLE)
+    if not r:
+        return
+    try:
+        ping = await msg.channel.send(r.mention, allowed_mentions=discord.AllowedMentions(roles=[r]))
+        await asyncio.sleep(3)
+        await ping.delete()
+    except discord.HTTPException:
+        pass
 
 
 # ───────────────────────── auto-moderation ─────────────────────────
@@ -298,24 +535,15 @@ SCAM_RE = re.compile(
     r"grabify|iplogger|2no\.co|bit\.ly/\S*robux)", re.I)
 SLUR_RE = re.compile(r"\b(n[i1!]gg(a|er|uh)s?|f[a@]gg?(ot)?s?|r[e3]t[a@]rds?|tr[a@]nn(y|ies)|k[i1]ke|ch[i1]nk|sp[i1]c)\b", re.I)
 
-FLOOD_N, FLOOD_SECS = 6, 7          # messages in seconds
-DUP_N, DUP_SECS = 4, 45             # same text repeated
-MENTION_LIMIT = 5                   # unique users/roles in one message
+FLOOD_N, FLOOD_SECS = 6, 7
+DUP_N, DUP_SECS = 4, 45
+MENTION_LIMIT = 5
 CAPS_MIN_LEN, CAPS_RATIO = 16, 0.75
 EMOJI_LIMIT = 12
 JOIN_RAID_N, JOIN_RAID_SECS = 8, 60
 
-recent = defaultdict(lambda: deque(maxlen=20))   # user_id -> (time, content)
+recent = defaultdict(lambda: deque(maxlen=20))
 joins = deque(maxlen=50)
-
-
-async def log(guild, title, desc, color=RED):
-    c = modlog(guild)
-    if c:
-        try:
-            await c.send(embed=embed(title, desc, color, "Mod Log"))
-        except discord.HTTPException:
-            pass
 
 
 async def strike(msg, reason, minutes=None, delete=True):
@@ -325,9 +553,8 @@ async def strike(msg, reason, minutes=None, delete=True):
             await msg.delete()
         except discord.HTTPException:
             pass
-    warns = STATE["warns"].get(str(m.id), [])
     now = time.time()
-    warns = [w for w in warns if now - w < 86400] + [now]
+    warns = [w for w in STATE["warns"].get(str(m.id), []) if now - w < 86400] + [now]
     STATE["warns"][str(m.id)] = warns
     save_state(STATE)
     if minutes is None:
@@ -340,19 +567,22 @@ async def strike(msg, reason, minutes=None, delete=True):
         except discord.HTTPException:
             action = "Timeout failed (check role order)"
     try:
-        await msg.channel.send(f"{m.mention} ⚠️ {reason}. {action.split(' (')[0]}.", delete_after=8)
+        await msg.channel.send(f"{m.mention} • {reason}. {action.split(' (')[0]}.", delete_after=8)
     except discord.HTTPException:
         pass
     await log(g, f"AutoMod • {reason}",
               f"**Member**: {m.mention} ({m})\n**Channel**: {msg.channel.mention}\n**Action**: {action}\n"
-              f"**Strikes (24h)**: {len(warns)}\n**Content**: {discord.utils.escape_markdown(msg.content[:900]) or '—'}")
+              f"**Strikes (24h)**: {len(warns)}\n**Content**: {discord.utils.escape_markdown(msg.content[:900]) or '—'}",
+              0xE5484D)
 
 
 @bot.event
 async def on_message(msg: discord.Message):
-    if msg.author.bot or not msg.guild or msg.guild.id != GUILD_ID:
+    if not msg.guild or msg.guild.id != GUILD_ID:
         return
-    if is_staff(msg.author):
+    if msg.webhook_id and msg.channel.id == CH["rell_updates"]:
+        return await rell_ping(msg)
+    if msg.author.bot or is_staff(msg.author):
         return
     text = msg.content or ""
     now = time.time()
@@ -362,40 +592,49 @@ async def on_message(msg: discord.Message):
     if SLUR_RE.search(text):
         return await strike(msg, "Slurs and hate speech aren't allowed")
     if INVITE_RE.search(text):
-        return await strike(msg, "Server invites aren't allowed (Rule Ⅴ)")
+        return await strike(msg, "Server invites aren't allowed (Rule Ⅲ)")
     uniq = {u.id for u in msg.mentions if not u.bot} | {r.id for r in msg.role_mentions}
     if msg.mention_everyone or len(uniq) >= MENTION_LIMIT:
-        return await strike(msg, "Mass mentions aren't allowed (Rule Ⅴ)", minutes=10)
+        return await strike(msg, "Mass mentions aren't allowed (Rule Ⅲ)", minutes=10)
 
     q = recent[msg.author.id]
     q.append((now, text.strip().lower()))
-    burst = [t for t, _ in q if now - t <= FLOOD_SECS]
-    if len(burst) >= FLOOD_N:
+    if len([t for t, _ in q if now - t <= FLOOD_SECS]) >= FLOOD_N:
         q.clear()
         try:
-            await msg.channel.purge(limit=25, check=lambda x: x.author.id == msg.author.id, after=dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=FLOOD_SECS + 3))
+            await msg.channel.purge(limit=25, check=lambda x: x.author.id == msg.author.id,
+                                    after=dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=FLOOD_SECS + 3))
         except discord.HTTPException:
             pass
-        return await strike(msg, "Slow down, that's spam (Rule Ⅴ)", minutes=5, delete=False)
+        return await strike(msg, "Slow down, that's spam (Rule Ⅲ)", minutes=5, delete=False)
     if text and sum(1 for t, c in q if c == text.strip().lower() and now - t <= DUP_SECS) >= DUP_N:
         q.clear()
-        return await strike(msg, "Repeated messages count as spam (Rule Ⅴ)")
+        return await strike(msg, "Repeated messages count as spam (Rule Ⅲ)")
 
     letters = [ch for ch in text if ch.isalpha()]
     if len(letters) >= CAPS_MIN_LEN and sum(ch.isupper() for ch in letters) / len(letters) >= CAPS_RATIO:
-        return await strike(msg, "Caps walls aren't allowed (Rule Ⅴ)", minutes=0)
+        return await strike(msg, "Caps walls aren't allowed (Rule Ⅲ)", minutes=0)
     emo_count = len(re.findall(r"<a?:\w+:\d+>", text)) + sum(1 for ch in text if ord(ch) >= 0x1F300)
     if emo_count >= EMOJI_LIMIT:
-        return await strike(msg, "Emoji walls aren't allowed (Rule Ⅴ)", minutes=0)
+        return await strike(msg, "Emoji walls aren't allowed (Rule Ⅲ)", minutes=0)
 
 
 @bot.event
 async def on_message_edit(before, after):
-    if after.content != before.content:
+    if after.content != before.content and not after.webhook_id:
         await on_message(after)
 
 
-# ───────────────────────── welcome & raid watch ─────────────────────────
+# ───────────────────────── welcome 門 & raid watch ─────────────────────────
+def welcome_embed(guild):
+    key = role(guild, KEY_ROLE)
+    desc = C.WELCOME_TEXT.format(rules=f"<#{CH['rules']}>", roles=f"<#{CH['roles']}>", info=f"<#{CH['info']}>",
+                                 key=key.mention if key else f"@{KEY_ROLE}")
+    e = embed(C.WELCOME_TITLE, desc, "Welcome")
+    e.set_image(url=f"attachment://{WELCOME_BANNER}")
+    return e
+
+
 @bot.event
 async def on_member_join(m: discord.Member):
     if m.guild.id != GUILD_ID:
@@ -403,29 +642,19 @@ async def on_member_join(m: discord.Member):
     now = time.time()
     joins.append(now)
     recent_joins = [t for t in joins if now - t <= JOIN_RAID_SECS]
-    age_days = (dt.datetime.now(dt.timezone.utc) - m.created_at).days
     if len(recent_joins) >= JOIN_RAID_N:
         q = role(m.guild, "Quorum")
-        await log(m.guild, "⚠️ Possible raid",
-                  f"{len(recent_joins)} joins in the last {JOIN_RAID_SECS}s. {q.mention if q else ''}")
+        await log(m.guild, "Possible raid", f"{len(recent_joins)} joins in the last {JOIN_RAID_SECS}s. "
+                  f"{q.mention if q else ''}", 0xE5484D)
+    age_days = (dt.datetime.now(dt.timezone.utc) - m.created_at).days
     if age_days < 3:
-        await log(m.guild, "New account joined", f"{m.mention} ({m}) — account is {age_days} day(s) old.", 0xF5A524)
-
+        await log(m.guild, "New account joined", f"{m.mention} ({m}) • account is {age_days} day(s) old.", 0xF5A524)
+    await log(m.guild, "Member joined", f"{m.mention} ({m})")
     c = chan(m.guild, "welcome")
-    rules, roles_ch, info = chan(m.guild, "rules"), chan(m.guild, "roles"), chan(m.guild, "info")
-    desc = (f"Welcome to Mushin, {m.mention}! This guild is a place for everyone to be whatever they want "
-            f"to be, and for dreams to be achieved within the seas of RELL.\n\n"
-            f"**Guild Access**\n"
-            f"Ⅰ. Go to {rules.mention} to read our guidelines and rules.\n"
-            f"Ⅱ. Once you understand them, press **I Acknowledge** to receive guild access.\n"
-            f"Ⅲ. Customize your roles in {roles_ch.mention} and check {info.mention} for anything you need.\n\n"
-            f"Thanks for joining our journey!")
-    e = discord.Embed(title="無心 • Welcome to Mushin", description=rn(m.guild, desc), color=VIOLET)
-    e.set_thumbnail(url=m.display_avatar.url)
-    e.set_image(url="attachment://banner_welcome.png")
-    e.set_footer(text=f"Mushin Guild • {stamp()}")
-    f = discord.File(os.path.join(HERE, "banner_welcome.png"), filename="banner_welcome.png")
-    await c.send(content=m.mention, embed=e, file=f, allowed_mentions=discord.AllowedMentions(users=True))
+    if c:
+        f = discord.File(os.path.join(HERE, WELCOME_BANNER), filename=WELCOME_BANNER)
+        await c.send(content=m.mention, embed=welcome_embed(m.guild), file=f,
+                     allowed_mentions=discord.AllowedMentions(users=[m], roles=False, everyone=False))
 
 
 @bot.event
@@ -434,99 +663,11 @@ async def on_member_remove(m: discord.Member):
         await log(m.guild, "Member left", f"{m} ({m.id})", 0x8A8F98)
 
 
-# ───────────────────────── commands ─────────────────────────
-async def panel_list(channel, field, line=None, remove=None):
-    """Add or remove a line in the list field of the bot's panel embed in this channel."""
-    async for msg in channel.history(limit=50, oldest_first=True):
-        if msg.author.id == bot.user.id and msg.embeds and any(f.name == field for f in msg.embeds[0].fields):
-            e = msg.embeds[0]
-            f = next(f for f in e.fields if f.name == field)
-            items = [] if f.value.strip() in ("・ N/A", "N/A", "—") else f.value.split("\n")
-            if line:
-                items.append(line)
-            if remove:
-                items = [i for i in items if remove.lower() not in i.lower()]
-            idx = [x.name for x in e.fields].index(field)
-            e.set_field_at(idx, name=field, value=("\n".join(items) or "・ N/A")[:1024], inline=False)
-            e.set_footer(text=f"Mushin Guild • Updated {stamp()}")
-            await msg.edit(embed=e)
-            return True
-    return False
-
-
-@bot.tree.command(name="ally", description="Add an allied group and its representative")
-@app_commands.describe(group="Group, guild or crew name", representative="Their representative in this server")
-@rank_at_least("Quorum")
-async def ally(inter: discord.Interaction, group: str, representative: discord.Member = None):
-    c = chan(inter.guild, "allies")
-    r = role(inter.guild, "Allied Representative")
-    if representative and r:
-        await representative.add_roles(r, reason=f"Ally representative for {group}")
-    line = f"・ **{group}**" + (f" — {representative.mention}" if representative else "")
-    ok = await panel_list(c, "Allies & Friendships", line=line)
-    await inter.response.send_message(f"{group} added to {c.mention}." if ok else "Couldn't find the allies panel.",
-                                      ephemeral=True)
-    await log(inter.guild, "Alliance added", f"{group} by {inter.user.mention}", GREEN)
-
-
-@bot.tree.command(name="unally", description="Remove a group from the allies list")
-@rank_at_least("Quorum")
-async def unally(inter: discord.Interaction, group: str):
-    c = chan(inter.guild, "allies")
-    await panel_list(c, "Allies & Friendships", remove=group)
-    await inter.response.send_message(f"{group} removed from {c.mention}.", ephemeral=True)
-
-
-@bot.tree.command(name="kos", description="Add a Kill-on-Sight target")
-@app_commands.describe(target="Roblox username, crew or organization", reason="Why they're KoS",
-                       reward="Optional reward for kills")
-@rank_at_least("Executive")
-async def kos(inter: discord.Interaction, target: str, reason: str, reward: str = ""):
-    c = chan(inter.guild, "enemies")
-    line = f"・ **{target}** — {reason}" + (f" ・ 💰 {reward}" if reward else "")
-    ok = await panel_list(c, "Enemies", line=line)
-    await inter.response.send_message(f"{target} added to {c.mention}." if ok else "Couldn't find the enemies panel.",
-                                      ephemeral=True)
-    await log(inter.guild, "KoS added", f"{target} by {inter.user.mention}: {reason}", RED)
-
-
-@bot.tree.command(name="unkos", description="Remove a target from the KoS list")
-@rank_at_least("Executive")
-async def unkos(inter: discord.Interaction, target: str):
-    c = chan(inter.guild, "enemies")
-    await panel_list(c, "Enemies", remove=target)
-    await inter.response.send_message(f"{target} removed from {c.mention}.", ephemeral=True)
-
-
-@bot.tree.command(name="order", description="Issue an order to guild members")
-@app_commands.describe(request="What you're requesting from Mushin (what, where, when)")
-@rank_at_least("Executive")
-async def order(inter: discord.Interaction, request: str):
-    c = chan(inter.guild, "orders")
-    e = embed("Mushin Guild • Order", f"**Order**\n\n{inter.user.mention} has requested **{request}** from Mushin!",
-              RED, "Orders")
-    em = emoji(inter.guild, "info_orders")
-    if em:
-        e.set_thumbnail(url=em.url)
-    e.add_field(name="Acknowledged (0)", value="—", inline=False)
-    await c.send(content="@here", embed=e, view=OrderView(),
-                 allowed_mentions=discord.AllowedMentions(everyone=True))
-    await inter.response.send_message(f"Order posted in {c.mention}.", ephemeral=True)
-
-
-@bot.tree.command(name="unwarn", description="Clear a member's AutoMod strikes")
-@rank_at_least("Executive")
-async def unwarn(inter: discord.Interaction, member: discord.Member):
-    STATE["warns"].pop(str(member.id), None)
-    save_state(STATE)
-    await inter.response.send_message(f"Cleared AutoMod strikes for {member.mention}.", ephemeral=True)
-
-
 # ───────────────────────── startup ─────────────────────────
 @bot.event
 async def setup_hook():
-    for v in (RulesView(), RolesView(), PingsView(), InfoView(), OrderView(), JoinView()):
-        bot.add_view(v)
+    bot.add_dynamic_items(RuleButton, RoleCatButton, RoleSelect, InfoButton, EntryButton)
+    bot.add_view(OrderView())
     g = discord.Object(id=GUILD_ID)
     bot.tree.copy_global_to(guild=g)
     await bot.tree.sync(guild=g)
