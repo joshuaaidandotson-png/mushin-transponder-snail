@@ -1,11 +1,11 @@
 """Mushin [RS] text content, shared by the bot and the panel poster.
 
-Wording comes from Joshua's drafts in each channel and the approved Rules Preview v2 (Dec 9, 2026).
+Wording comes from Joshua's drafts in each channel and the approved Rules Preview v3 (Dec 9, 2026).
 """
 
 BLUE = 0x5B8DEF   # Mushin embeds
-GREEN = 0x3DDC84  # RELL Seas embeds
-VERSION = "v1.0"
+GREEN = 0x3DDC84  # Rell Seas embeds
+VERSION = "v1.1"
 
 
 def footer(kind):
@@ -16,13 +16,14 @@ def footer(kind):
 WELCOME_TITLE = "Welcome To Mushin • 門"
 WELCOME_TEXT = (
     "Welcome to the Mushin Guild! We're a community of players who strive to follow their passions, "
-    "sharpen their skills, and become the best they can be across the seas of RELL. "
+    "sharpen their skills, and become the best they can be across the seas of Rell. "
     "We're glad to have you aboard!\n\n"
     "**Mushin Key Access**\n\n"
-    "Ⅰ. Read the guidelines in {rules}.\n"
-    "Ⅱ. Click the **\"I Acknowledge\"** reaction to receive the {key}.\n"
+    "Ⅰ. Read the guidelines in {rules}.\n\n"
+    "Ⅱ. Press the **\"I Acknowledge\"** button to receive the {key}.\n\n"
     "Ⅲ. Pick your roles & classes in {roles} and check out {info} for any questions.\n\n"
-    "*Thanks for joining!*"
+    "*Thanks for joining!*\n\n"
+    "*Clear your mind. Sharpen your blade.*"
 )
 
 # ───────── rules 規 ─────────
@@ -30,7 +31,7 @@ RULES_TITLE = "Mushin's Rules & Guidelines • 規"
 RULES_AUTHOR = "Mushin's Rules & Guidelines"
 RULES_TEXT = (
     "Welcome to Mushin! We're a guild where players chase their aspirations, make friends, conquer "
-    "dungeons and grow stronger together. While you're in this server or representing Mushin in RELL Seas, "
+    "dungeons and grow stronger together. While you're in this server or representing Mushin in Rell Seas, "
     "you follow these guidelines and respect every player. Tap a section below to read it.\n\n"
     "*Questions? Contact an {executive} for clarification.*"
 )
@@ -48,30 +49,41 @@ RULES = {
     "content": ("Content & NSFW", "Ⅱ. CONTENT & NSFW", [
         "No NSFW, gore or shocking content anywhere, including profiles, names and statuses.",
         "Keep content in the channel it belongs in.",
+        "No hateful or offensive memes, images, links or nicknames.",
+        "No suspicious links, IP grabbers, scams or unknown file downloads.",
+        "Never share anyone's personal info, photos or private messages without their consent.",
     ]),
     "spam": ("Spam, Mentions & Ads", "Ⅲ. SPAM, MENTIONS & ADS", [
         "No spam, message floods, or emoji or caps walls.",
         "No mass or unneeded pings. Use ping roles only for their purpose.",
-        "No advertising other servers or groups without Quorum approval.",
+        "No advertising other servers or groups, in channels or members' DMs, without Quorum approval.",
+        "Don't ping staff for things that aren't urgent. Use <#1579775536908210186>.",
+        "Bot commands go in <#1571648539971297393>.",
     ]),
     "voice": ("Voice Chat", "Ⅳ. VOICE CHAT", [
         "No ear-rape, soundboard spam, or voice changers used to annoy.",
         "Follow whoever is leading a raid or op in comms.",
+        "Keep callouts clear during raids, and mute if you have background noise.",
+        "No recording or streaming others without their consent.",
+        "Every text rule applies in voice too.",
     ]),
     "tos": ("Roblox & Discord ToS", "Ⅴ. ROBLOX & DISCORD TOS", [
         "Follow the Roblox Terms of Use and Community Standards.",
         "Follow Discord's Terms of Service and Community Guidelines. You must be 13+.",
+        "No exploits, hacks, macros or auto-clickers in Rell Seas.",
+        "No real-money trading, account selling, or scamming in trades.",
+        "No ban evasion with alt accounts. Report exploiters and scammers to an Executive with proof.",
     ]),
 }
-ACK_TITLE = "Mushin Rule Acknowledgment"
-ACK_TEXT = ("Once you've read and understood the rules, react with **I Acknowledge** below. "
+ACK_TITLE = "Mushin's Rule Acknowledgment • 規"
+ACK_TEXT = ("Once you've read and understood the rules, press **I Acknowledge** below. "
             "You'll get {key} and unlock the rest of the server.")
 
 # ───────── apply 申 ─────────
 APPLY_TITLE = "Interested In Joining Mushin? • 申"
 APPLY_TEXT = (
     "Are you interested in joining Mushin? We have much to offer once you become an {associate}! "
-    "To join our guild, simply react with the **\"Join Mushin\"** reaction to gain the role!\n\n"
+    "To join our guild, simply press the **\"Join Mushin\"** button to gain the role!\n\n"
     "We do not require {associate}s to partake in any test or tryout to join Mushin. In order to advance "
     "in rank, you will need to participate in trainings and events, and be recognized by the community.\n\n"
     "**There are ways to advance through the ranks in both PvE & PvP**, and everyone has their own "
@@ -80,7 +92,7 @@ APPLY_TEXT = (
 )
 
 # ───────── roles 選 ─────────
-ROLES_TITLE = "Customize Your Roles • 選"
+ROLES_TITLE = "Mushin's Roles • 選"
 ROLES_TEXT = "Customize your Mushin profile with the selections below! Change your roles at any point!"
 # key: (button label, divider label the roles sit under, max picks; 0 = no limit)
 ROLE_CATS = {
@@ -95,17 +107,17 @@ ROLE_CATS = {
 }
 
 # ───────── information 報 ─────────
-INFO_TITLE = "Mushin Information • 報"
+INFO_TITLE = "Mushin's Information • 報"
 INFO_AUTHOR = "Mushin Information"
 INFO_TEXT = (
     "Welcome to Mushin's Information center. We know joining a new guild can be confusing and intimidating, "
-    "so we created this basic FAQ to help you navigate through our guild and RELL Seas! Hopefully this will "
-    "give you great insight into our guild and the seas of RELL!"
+    "so we created this basic FAQ to help you navigate through our guild and Rell Seas! Hopefully this will "
+    "give you great insight into our guild and the seas of Rell!"
 )
 # key: (button label, color, section title, bullets). {leaders} and {mentor} are filled live by the bot.
 INFO = {
     "hall": ("Guild Hall", BLUE, "GUILD HALL • WHAT IS MUSHIN?", [
-        "Mushin (無心, \"no-mind\") is a RELL Seas guild for players who want to grow stronger, make friends "
+        "Mushin (無心, \"no-mind\") is a Rell Seas guild for players who want to grow stronger, make friends "
         "and chase their dreams on the seas.",
         "We raid, clear dungeons, train together and back each other up in fights.",
         "Every rank is earned through activity, loyalty and skill.",
@@ -119,13 +131,13 @@ INFO = {
         "Promotions come from activity, answering orders and showing up for the guild.",
     ]),
     "join": ("How to Join", BLUE, "HOW TO JOIN", [
-        "Read 規・rules and react with **I Acknowledge** to get Mushin Key and unlock the server.",
-        "React with **Join Mushin** in 申・apply. You start as an Associate.",
+        "Read 規・rules and press **I Acknowledge** to get Mushin Key and unlock the server.",
+        "Press **Join Mushin** in 申・apply. You start as an Associate.",
         "Pick your roles in 選・roles.",
         "Attend trainings and events and answer orders to rank up, in PvE or PvP.",
     ]),
     "snail": ("Transponder Snail", BLUE, "TRANSPONDER SNAIL • OUR BOT", [
-        "**Rules & access**: the I Acknowledge reaction in 規・rules and the Join Mushin reaction in 申・apply.",
+        "**Rules & access**: the I Acknowledge button in 規・rules and the Join Mushin button in 申・apply.",
         "**Roles**: the buttons in 選・roles.",
         "**/ally** (Quorum+): adds or removes an allied guild in 友・allies.",
         "**/kos** (Executive+): adds or removes a Kill-on-Sight target in 敵・enemies.",
@@ -139,20 +151,20 @@ INFO = {
         "**Initiation of war**: only Quorum+ declares war. Targets go up in 敵・enemies, and orders follow in "
         "命・orders. Never start a fight in Mushin's name on your own.",
     ]),
-    "starter": ("Starter Guide", GREEN, "RELL SEAS • STARTER GUIDE", [
+    "starter": ("Starter Guide", GREEN, "Rell Seas • STARTER GUIDE", [
         "Pick a faction: Pirate, Marine, Seas Government or Revolutionary.",
         "Level up on the starter islands, then sail out with a crew.",
         "Build your fighting style: Devil Fruit, Haki, Rokushiki, Black Leg, Dragon Claw or Swordsman.",
         "Train occupations (Doctor, Crafting, Cooking, Navigation and more) for gear and supplies.",
         "Stuck? Ask a {mentor}. They're here to help new players.",
     ]),
-    "fruits": ("Devil Fruits", GREEN, "RELL SEAS • DEVIL FRUITS", [
+    "fruits": ("Devil Fruits", GREEN, "Rell Seas • DEVIL FRUITS", [
         "**Logia**: become an element, like fire, ice or smoke.",
         "**Zoan**: transform into an animal or hybrid form.",
         "**Paramecia**: unique powers that change your body or the world around you.",
         "Every fruit user loses the ability to swim.",
     ]),
-    "haki": ("Haki", GREEN, "RELL SEAS • HAKI", [
+    "haki": ("Haki", GREEN, "Rell Seas • HAKI", [
         "**Haoshoku** (Conqueror's): overpower weaker enemies with sheer will.",
         "**Busoshoku** (Armament): harden your body to block and hit harder, even against Logia users.",
         "**Kenbunshoku** (Observation): sense and dodge incoming attacks.",
@@ -178,4 +190,6 @@ ENEMIES_LIST = "Enemies"
 
 
 def bullets(lines):
-    return "\n".join(f"• {l}" for l in lines)
+    return "\n\n".join(f"• {l}" for l in lines)
+
+COMING_SOON = "*Coming Soon*"
