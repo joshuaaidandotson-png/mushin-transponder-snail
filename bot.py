@@ -1,4 +1,4 @@
-"""Transponder Snail — Mushin Guild bot (Rell Seas). v1.1
+"""Transponder Snail — Mushin Guild bot (Rell Seas). v1.2
 
 Rules panel buttons, the I Acknowledge and Join Mushin buttons, role pickers, the information desk,
 welcome messages, ally/enemy panels, Rell update pings, auto-moderation, and slash commands:
@@ -6,10 +6,16 @@ welcome messages, ally/enemy panels, Rell update pings, auto-moderation, and sla
 /slowmode /lock /unlock /sticky). Panels are posted once over the REST API and edited in place; every
 button here is persistent, so they keep working across restarts. Warnings, AutoMod strikes, stickies and
 lock records are kept in a pinned state message in 審・void-century, so they survive a wiped disk.
+v1.2: /lock silences every role below Executive (only Executive and above can still talk) and /unlock restores
+the exact earlier overwrites from a snapshot in the state message; full server logging to 審・void-century
+(channels, roles, members, moderation done anywhere, messages, server settings, emoji/stickers/webhooks/invites,
+AutoMod) built on the audit log, batched so it never spams.
 Token comes from the DISCORD_TOKEN environment variable.
 """
 import os
 import io
+import sys
+import urllib.request
 import re
 import json
 import time
@@ -55,11 +61,15 @@ PRESENCE = "Waiting for Rell Seas to Release"
 PANEL_TITLES = {C.WELCOME_TITLE, C.RULES_TITLE, C.ACK_TITLE, C.APPLY_TITLE, C.ROLES_TITLE, C.INFO_TITLE,
                 C.ALLIES_TITLE, C.ENEMIES_TITLE, STICKY_TITLE}
 RED, AMBER, GREY = 0xE5484D, 0xF5A524, 0x8A8F98
+LOG_VERSION = "v1.2"  # log embeds; panels stay on C.VERSION
+EXEC_ROLE_ID = 1567852160526323832
+LOCK_PERMS = ("send_messages", "send_messages_in_threads", "add_reactions")
 
-intents = discord.Intents.default()
-intents.members = True               # welcome, role checks on uncached members
-intents.message_content = True       # auto-moderation
-bot = commands.Bot(command_prefix=commands.when_mentioned, intents=intents, help_command=None)
+SAFE_INTENTS = os.environ.get("MUSHIN_SAFE_INTENTS") == "1"  # set when a privileged intent is off in the portal
+intents = discord.Intents.default()  # includes guilds, moderation (audit log), emojis, webhooks, invites, AutoMod
+intents.members = not SAFE_INTENTS          # welcome, join/leave logs, role checks on uncached members
+intents.message_content = not SAFE_INTENTS  # auto-moderation, message edit/delete logs
+bot = commands.Bot(command_prefix=commands.when_mentioned, intents=intents, help_command=None, max_messages=5000)
 
 
 # ───────────────────────── helpers ─────────────────────────
@@ -67,7 +77,7 @@ def embed(title=None, desc=None, kind="Guild", color=C.BLUE, author=None):
     e = discord.Embed(title=title, description=desc, color=color)
     if author:
         e.set_author(name=author)
-    e.set_footer(text=C.footer(kind))
+    e.set_footer(text=f"Mushin • Logs • {LOG_VERSION}" if kind == "Logs" else C.footer(kind))
     return e
 
 
@@ -892,6 +902,35 @@ async def slowmode(inter: discord.Interaction, seconds: app_commands.Range[int, 
               f"**Delay**: {seconds}s")
 
 
+def exec_role(guild):
+    return role(guild, "Executive") or guild.get_role(EXEC_ROLE_ID)
+
+
+def speaks_when_locked(guild, target, exe):
+    """Executive and above (and anyone with Administrator) keep talking in a locked channel."""
+    if isinstance(target, discord.Role):
+        return target.permissions.administrator or (exe is not None and target >= exe)
+    if isinstance(target, discord.Member):
+        return (target.id == guild.owner_id or target.guild_permissions.administrator
+                or (exe is not None and target.top_role >= exe))
+    return False
+
+
+def ow_snapshot(channel, target):
+    """The target's exact overwrite in the channel, or None when it has none."""
+    ow = channel.overwrites.get(target)
+    if ow is None:
+        return {"t": "m" if isinstance(target, discord.Member) else "r", "absent": True}
+    allow, deny = ow.pair()
+    return {"t": "m" if isinstance(target, discord.Member) else "r", "a": allow.value, "d": deny.value}
+
+
+async def resolve_target(guild, tid, kind):
+    if kind == "m":
+        return await get_member(guild, int(tid))
+    return guild.get_role(int(tid))
+
+
 async def set_lock(inter, channel, lock):
     ch = channel or inter.channel
     if not isinstance(ch, discord.TextChannel):
@@ -899,29 +938,68 @@ async def set_lock(inter, channel, lock):
     await inter.response.defer(ephemeral=True)
     await state_ready()
     g = inter.guild
-    targets = [t for t in (g.default_role, key_role(g)) if t is not None]
     rec = STATE["locks"].get(str(ch.id))
     try:
         if lock:
             if rec is not None:
                 return await inter.followup.send(f"{ch.mention} is already locked.", ephemeral=True)
-            rec = {}
+            exe = exec_role(g)
+            if exe is None:
+                return await inter.followup.send("I couldn't find the Executive role, so I didn't lock anything.",
+                                                 ephemeral=True)
+            plan, snap = [], {}
+            targets = [g.default_role] + [t for t in ch.overwrites if t != g.default_role]
             for t in targets:
+                if not isinstance(t, (discord.Role, discord.Member)) or speaks_when_locked(g, t, exe):
+                    continue
+                snap[str(t.id)] = ow_snapshot(ch, t)
                 ow = ch.overwrites_for(t)
-                rec[str(t.id)] = ow.send_messages
-                ow.send_messages = False
+                for p in LOCK_PERMS:
+                    setattr(ow, p, False)
+                plan.append((t, ow))
+            if not exe.permissions.administrator:  # Executive keeps its voice even with @everyone denied
+                snap[str(exe.id)] = ow_snapshot(ch, exe)
+                ow = ch.overwrites_for(exe)
+                for p in LOCK_PERMS:
+                    setattr(ow, p, True)
+                plan.append((exe, ow))
+            STATE["locks"][str(ch.id)] = {"v": 2, "snap": snap, "by": inter.user.id, "t": int(time.time())}
+            save_state()  # snapshot saved before anything changes, so /unlock can always restore it
+            for t, ow in plan:
                 await ch.set_permissions(t, overwrite=ow, reason=f"/lock by {inter.user}")
-            STATE["locks"][str(ch.id)] = rec
         else:
-            if rec is None and all(ch.overwrites_for(t).send_messages is not False for t in targets):
-                return await inter.followup.send(f"{ch.mention} isn't locked.", ephemeral=True)
-            rec = rec or {}
-            for t in targets:
-                ow = ch.overwrites_for(t)
-                ow.send_messages = rec.get(str(t.id))
-                await ch.set_permissions(t, overwrite=None if ow.is_empty() else ow, reason=f"/unlock by {inter.user}")
+            if rec is None:
+                targets = [t for t in (g.default_role, key_role(g)) if t is not None]
+                if all(ch.overwrites_for(t).send_messages is not False for t in targets):
+                    return await inter.followup.send(f"{ch.mention} isn't locked.", ephemeral=True)
+                for t in targets:  # locked by hand: lift the send deny on @everyone and Mushin Key
+                    ow = ch.overwrites_for(t)
+                    ow.send_messages = None
+                    await ch.set_permissions(t, overwrite=None if ow.is_empty() else ow,
+                                             reason=f"/unlock by {inter.user}")
+            elif isinstance(rec, dict) and rec.get("v") == 2:
+                for tid, old in rec["snap"].items():
+                    t = await resolve_target(g, tid, old.get("t"))
+                    if t is None:
+                        continue  # role or member is gone
+                    if old.get("absent"):
+                        await ch.set_permissions(t, overwrite=None, reason=f"/unlock by {inter.user}")
+                    else:
+                        ow = discord.PermissionOverwrite.from_pair(discord.Permissions(old["a"]),
+                                                                   discord.Permissions(old["d"]))
+                        await ch.set_permissions(t, overwrite=ow, reason=f"/unlock by {inter.user}")
+            else:  # v1.1 record: {target id: previous send_messages}
+                for tid, prev in rec.items():
+                    t = g.get_role(int(tid))
+                    if t is None:
+                        continue
+                    ow = ch.overwrites_for(t)
+                    ow.send_messages = prev
+                    await ch.set_permissions(t, overwrite=None if ow.is_empty() else ow,
+                                             reason=f"/unlock by {inter.user}")
             STATE["locks"].pop(str(ch.id), None)
     except discord.HTTPException as ex:
+        save_state()
         return await inter.followup.send(f"Couldn't change the channel: {ex.text or ex}", ephemeral=True)
     save_state()
     word = "locked" if lock else "unlocked"
@@ -930,11 +1008,14 @@ async def set_lock(inter, channel, lock):
                                   "Moderation", RED if lock else C.BLUE), allowed_mentions=NO_PINGS)
     except discord.HTTPException:
         pass
-    await inter.followup.send(f"{ch.mention} {word}.", ephemeral=True)
-    await log(g, f"Channel {word}", f"**Channel**: {ch.mention}\n**By**: {inter.user.mention}", RED if lock else C.BLUE)
+    await inter.followup.send(f"{ch.mention} {word}." + (" Only Executive and above can talk here now." if lock else
+                                                         " Permissions are back exactly as they were."),
+                              ephemeral=True)
+    await log(g, f"Channel {word}", f"**Channel**: {ch.mention}\n**By**: {inter.user.mention}"
+              + ("\n**Who can talk**: Executive and above" if lock else ""), RED if lock else C.BLUE)
 
 
-@bot.tree.command(name="lock", description="Stop members from sending messages in a channel")
+@bot.tree.command(name="lock", description="Only Executive and above can talk in a channel")
 @app_commands.describe(channel="Defaults to this channel")
 @rank_at_least("Executive")
 async def lock(inter: discord.Interaction, channel: discord.TextChannel = None):
@@ -967,6 +1048,7 @@ async def repost_sticky(channel, delay=STICKY_DELAY):
         new = await channel.send(embed=sticky_embed(text), allowed_mentions=NO_PINGS)
         STICKY_LAST[channel.id] = new.id
         if old:
+            BOT_DELETED.append(old)
             try:
                 await channel.get_partial_message(old).delete()
             except discord.HTTPException:
@@ -1020,6 +1102,7 @@ async def sticky_remove(inter: discord.Interaction):
         t.cancel()
     old = STICKY_LAST.pop(ch.id, None)
     if old:
+        BOT_DELETED.append(old)
         try:
             await ch.get_partial_message(old).delete()
         except discord.HTTPException:
@@ -1083,6 +1166,7 @@ joins = deque(maxlen=50)
 async def strike(msg, reason, minutes=None, delete=True):
     m, g = msg.author, msg.guild
     if delete:
+        BOT_DELETED.append(msg.id)
         try:
             await msg.delete()
         except discord.HTTPException:
@@ -1184,10 +1268,10 @@ async def on_member_join(m: discord.Member):
     if len(recent_joins) >= JOIN_RAID_N:
         q = role(m.guild, "Quorum")
         await log(m.guild, "Possible raid", f"{len(recent_joins)} joins in the last {JOIN_RAID_SECS}s.", RED, ping=q)
-    age_days = (dt.datetime.now(dt.timezone.utc) - m.created_at).days
-    if age_days < 3:
-        await log(m.guild, "New account joined", f"{m.mention} ({m}) • account is {age_days} day(s) old.", AMBER)
-    await log(m.guild, "Member joined", f"{m.mention} ({m})")
+    created, age_days = account_age(m)
+    qlog(log_embed("Member joined" + (" • new account" if age_days < 3 else ""), None, AMBER if age_days < 3 else GREEN,
+                   [("Member", f"{m.mention} ({m})"), ("Account created", created),
+                    ("Members now", str(m.guild.member_count or "?"))]))
     c = chan(m.guild, "welcome")
     if c:
         f = discord.File(os.path.join(HERE, WELCOME_BANNER), filename=WELCOME_BANNER)
@@ -1197,8 +1281,641 @@ async def on_member_join(m: discord.Member):
 
 @bot.event
 async def on_member_remove(m: discord.Member):
-    if m.guild.id == GUILD_ID:
-        await log(m.guild, "Member left", f"{m} ({m.id})", GREY)
+    if m.guild.id != GUILD_ID:
+        return
+    created, _ = account_age(m)
+    roles = [r.mention for r in sorted(m.roles, key=lambda r: -r.position) if not r.is_default()]
+    fields = [("Member", f"{m.mention} ({m})"), ("Account created", created)]
+    if m.joined_at:
+        fields.append(("Joined", f"<t:{int(m.joined_at.timestamp())}:R>"))
+    fields.append(("Roles", ", ".join(roles)[:1024] or "none"))
+    qlog(log_embed("Member left", None, GREY, fields))
+
+
+# ───────────────────────── server logs 審 (v1.2) ─────────────────────────
+# Everything here goes to 審・void-century through one queue: embeds that land together are sent as one message
+# (up to 10 embeds, under Discord's 6000-character limit), and noisy events are gathered into one summary.
+AL = discord.AuditLogAction
+LOGQ = None
+LOG_TASK = None
+BATCHES = {}
+BOT_DELETED = deque(maxlen=500)   # messages the bot removed itself (AutoMod), already logged elsewhere
+LOG_SEND_GAP = 1.2
+GREEN = 0x3DDC84
+DANGER_PERMS = ("administrator", "manage_guild", "manage_roles", "manage_channels", "ban_members", "kick_members",
+                "moderate_members", "manage_messages", "manage_webhooks", "mention_everyone")
+BOT_REASONS = ("Acknowledged the rules", "Joined Mushin")  # already logged by the button itself
+SKIP_ACTIONS = {AL.thread_create, AL.thread_update, AL.message_pin, AL.message_unpin, AL.automod_block_message,
+                AL.automod_flag_message, AL.automod_timeout_member, AL.app_command_permission_update}
+for _n in ("automod_quarantine_user", "home_settings_create", "home_settings_update"):
+    if hasattr(AL, _n):
+        SKIP_ACTIONS.add(getattr(AL, _n))
+# actions the bot's own commands already log with the person who ran them
+BOT_LOGGED = {AL.kick, AL.ban, AL.unban, AL.member_update, AL.message_delete, AL.message_bulk_delete,
+              AL.overwrite_create, AL.overwrite_update, AL.overwrite_delete}
+
+
+def qlog(e, file=None):
+    """Queue a log embed for 審・void-century."""
+    global LOGQ, LOG_TASK
+    if LOGQ is None:
+        LOGQ = asyncio.Queue()
+    LOGQ.put_nowait((e, file))
+    if LOG_TASK is None or LOG_TASK.done():
+        LOG_TASK = asyncio.get_running_loop().create_task(_log_sender())
+
+
+async def _log_sender():
+    while True:
+        e, file = await LOGQ.get()
+        group, size = [e], len(e)
+        while file is None and len(group) < 10 and not LOGQ.empty():
+            nxt, nfile = LOGQ._queue[0]
+            if nfile is not None or size + len(nxt) > 5800:
+                break
+            LOGQ.get_nowait()
+            group.append(nxt)
+            size += len(nxt)
+        c = bot.get_channel(CH["logs"])
+        if c is not None:
+            try:
+                if file is not None:
+                    await c.send(embed=e, file=file, allowed_mentions=NO_PINGS)
+                else:
+                    await c.send(embeds=group, allowed_mentions=NO_PINGS)
+            except discord.HTTPException as ex:
+                print(f"logs: send failed ({ex})", flush=True)
+            except Exception as ex:  # never let the sender die
+                print(f"logs: {type(ex).__name__}: {ex}", flush=True)
+        await asyncio.sleep(LOG_SEND_GAP)
+
+
+def log_embed(title, desc=None, color=C.BLUE, fields=()):
+    e = embed(title[:256], (desc or None) and desc[:4000], "Logs", color)
+    for n, v in fields:
+        e.add_field(name=n[:256], value=(v or "—")[:1024], inline=False)
+    e.timestamp = dt.datetime.now(dt.timezone.utc)
+    return e
+
+
+def batch(key, title, line, color=C.BLUE, delay=8, header=""):
+    """Gather lines under one key and post them as a single embed after `delay` seconds."""
+    b = BATCHES.get(key)
+    if b is None:
+        b = BATCHES[key] = {"title": title, "color": color, "lines": [], "header": header}
+        asyncio.get_running_loop().create_task(_flush_batch(key, delay))
+    if line not in b["lines"]:
+        b["lines"].append(line)
+
+
+async def _flush_batch(key, delay):
+    await asyncio.sleep(delay)
+    b = BATCHES.pop(key, None)
+    if not b or not b["lines"]:
+        return
+    text, shown = b["header"], 0
+    for ln in b["lines"]:
+        if len(text) + len(ln) + 40 > 3900:
+            break
+        text += ("\n" if text else "") + ln
+        shown += 1
+    if shown < len(b["lines"]):
+        text += f"\n…and {len(b['lines']) - shown} more"
+    qlog(log_embed(b["title"], text, b["color"]))
+
+
+def who(entry):
+    uid = getattr(entry, "user_id", None) or (entry.user.id if entry.user else None)
+    if uid is None:
+        return "Unknown"
+    name = f" ({entry.user})" if entry.user else ""
+    return f"<@{uid}>{name}"
+
+
+def _mention(obj):
+    if obj is None:
+        return "none"
+    if isinstance(obj, discord.Role):
+        return obj.mention
+    if isinstance(obj, (discord.abc.GuildChannel, discord.Thread)):
+        return obj.mention
+    if isinstance(obj, (discord.Member, discord.User)):
+        return f"{obj.mention} ({obj})"
+    if isinstance(obj, discord.Object):
+        t = getattr(obj, "type", None)
+        if t is discord.Role:
+            return f"<@&{obj.id}>"
+        if t in (discord.Member, discord.User):
+            return f"<@{obj.id}>"
+        return f"<#{obj.id}>"  # channels are the only other targets shown with _mention
+    return str(obj)
+
+
+def fmt_val(v):
+    if v is None or v == "":
+        return "none"
+    if isinstance(v, bool):
+        return "Yes" if v else "No"
+    if isinstance(v, discord.Colour):
+        return "default" if v.value == 0 else str(v)
+    if isinstance(v, discord.Asset):
+        return f"[image]({v.url})"
+    if isinstance(v, dt.datetime):
+        return f"<t:{int(v.timestamp())}:f>"
+    if isinstance(v, discord.Permissions):
+        on = [n for n, x in v if x]
+        return ", ".join(perm_name(n) for n in on) or "none"
+    if isinstance(v, tuple) and hasattr(v, "name") and hasattr(v, "value"):  # discord.py enum value
+        return str(v.name).replace("_", " ")
+    if isinstance(v, (list, tuple)):
+        return ", ".join(fmt_val(x) for x in v) or "none"
+    if isinstance(v, (discord.Role, discord.abc.GuildChannel, discord.Member, discord.User, discord.Object)):
+        return _mention(v)
+    s = str(v)
+    return s if len(s) <= 300 else s[:297] + "…"
+
+
+def perm_name(n):
+    return n.replace("_", " ").replace("guild", "server").title()
+
+
+def perm_diff(before, after):
+    """'+Ban Members, −Kick Members' between two Permissions."""
+    b = dict(before or discord.Permissions.none())
+    a = dict(after or discord.Permissions.none())
+    plus = [perm_name(n) for n, x in a.items() if x and not b.get(n)]
+    minus = [perm_name(n) for n, x in b.items() if x and not a.get(n)]
+    return ", ".join([f"+{p}" for p in plus] + [f"−{p}" for p in minus]) or "no change"
+
+
+LABELS = {"name": "Name", "topic": "Topic", "slowmode_delay": "Slowmode (s)", "nsfw": "Age-restricted",
+          "colour": "Color", "color": "Color", "hoist": "Shown separately", "mentionable": "Mentionable",
+          "icon": "Icon", "banner": "Banner", "splash": "Invite splash", "verification_level": "Verification level",
+          "explicit_content_filter": "Content filter", "default_notifications": "Default notifications",
+          "afk_channel": "AFK channel", "afk_timeout": "AFK timeout", "system_channel": "System channel",
+          "rules_channel": "Rules channel", "public_updates_channel": "Updates channel",
+          "vanity_url_code": "Vanity URL", "mfa_level": "2FA for mods", "description": "Description",
+          "bitrate": "Bitrate", "user_limit": "User limit", "rtc_region": "Voice region", "type": "Type",
+          "default_auto_archive_duration": "Thread archive", "unicode_emoji": "Role emoji", "nick": "Nickname",
+          "owner": "Owner", "premium_progress_bar_enabled": "Boost bar", "preferred_locale": "Language",
+          "widget_enabled": "Widget", "parent_id": "Category", "position": "Position"}
+QUIET_KEYS = {"id", "flags", "permission_overwrites", "overwrites", "available_tags", "default_reaction_emoji",
+              "default_thread_slowmode_delay", "video_quality_mode", "system_channel_flags", "avatar", "tags",
+              "permissions_new", "position", "parent_id"}  # position/category moves come from the channel event
+
+
+def diff_lines(entry, skip=()):
+    before, after = entry.changes.before, entry.changes.after
+    keys = [k for k, _ in after] + [k for k, _ in before if not hasattr(after, k)]
+    out, seen = [], set()
+    for k in keys:
+        label = LABELS.get(k, k.replace("_", " ").capitalize())
+        if k in seen or label in seen or k in QUIET_KEYS or k in skip:
+            continue
+        seen.update((k, label))
+        b, a = getattr(before, k, None), getattr(after, k, None)
+        if k == "permissions":
+            out.append(f"• **Permissions**: {perm_diff(b, a)}")
+            continue
+        if k == "parent_id":
+            b, a = (f"<#{b}>" if b else None), (f"<#{a}>" if a else None)
+        if k == "topic" or (isinstance(b, str) and isinstance(a, str) and len(b) + len(a) > 120):
+            out.append(f"• **{label}**\n  Before: {fmt_val(b)}\n  After: {fmt_val(a)}")
+        else:
+            out.append(f"• **{label}**: {fmt_val(b)} → {fmt_val(a)}")
+    return out
+
+
+def ow_state(allow, deny, perm):
+    if allow is not None and getattr(allow, perm, False):
+        return "✅"
+    if deny is not None and getattr(deny, perm, False):
+        return "❌"
+    return "➖"
+
+
+def overwrite_line(entry):
+    target = entry.extra
+    b, a = entry.changes.before, entry.changes.after
+    ba, bd, aa, ad = (getattr(b, "allow", None), getattr(b, "deny", None),
+                      getattr(a, "allow", None), getattr(a, "deny", None))
+    if entry.action is AL.overwrite_delete:
+        return f"• {_mention(target)}: overwrite removed"
+    perms = sorted({n for p in (ba, bd, aa, ad) if p is not None for n, x in p if x})
+    parts = []
+    for n in perms:
+        s0, s1 = ow_state(ba, bd, n), ow_state(aa, ad, n)
+        if s0 != s1:
+            parts.append(f"{perm_name(n)} {s0}→{s1}" if entry.action is AL.overwrite_update else f"{perm_name(n)} {s1}")
+    head = "overwrite added" if entry.action is AL.overwrite_create else "changed"
+    return f"• {_mention(target)} {head}: " + (", ".join(parts) or "no permission changes")
+
+
+def important_role(r):
+    if not isinstance(r, discord.Role):
+        return False
+    if r.name in RANKS or r.name in STAFF_ROLES:
+        return True
+    return any(getattr(r.permissions, p, False) for p in DANGER_PERMS)
+
+
+def picker_role_ids(guild):
+    ids = set()
+    for k in C.ROLE_CATS:
+        ids.update(r.id for r in category_roles(guild, k))
+    return ids
+
+
+def _roles(lst, guild):
+    out = []
+    for r in lst or []:
+        out.append(guild.get_role(r.id) or r if isinstance(r, discord.Object) else r)
+    return out
+
+
+def _rname(r):
+    return r.mention if isinstance(r, discord.Role) else f"<@&{r.id}>"
+
+
+PICKER_PENDING = {}  # member id -> {"add": [...], "rem": [...]}
+
+
+def picker_change(member_id, added, removed):
+    p = PICKER_PENDING.setdefault(member_id, {"add": [], "rem": []})
+    for r in added:
+        if r in p["rem"]:
+            p["rem"].remove(r)
+        elif r not in p["add"]:
+            p["add"].append(r)
+    for r in removed:
+        if r in p["add"]:
+            p["add"].remove(r)
+        elif r not in p["rem"]:
+            p["rem"].append(r)
+    if "picker" not in BATCHES:
+        BATCHES["picker"] = {"title": "Role picker • 選", "color": GREY, "lines": [], "header": ""}
+        asyncio.get_running_loop().create_task(_flush_picker())
+
+
+async def _flush_picker(delay=20):
+    await asyncio.sleep(delay)
+    b = BATCHES.setdefault("picker", {"title": "Role picker • 選", "color": GREY, "lines": [], "header": ""})
+    for mid, p in list(PICKER_PENDING.items()):
+        bits = [f"+{_rname(r)}" for r in p["add"]] + [f"−{_rname(r)}" for r in p["rem"]]
+        if bits:
+            b["lines"].append(f"• <@{mid}>: " + " ".join(bits))
+    PICKER_PENDING.clear()
+    await _flush_batch("picker", 0)
+
+
+def log_member_roles(entry, guild):
+    added = _roles(getattr(entry.changes.after, "roles", None), guild)
+    removed = _roles(getattr(entry.changes.before, "roles", None), guild)
+    if not added and not removed:
+        return
+    tid = entry.target.id if entry.target else None
+    target = f"<@{tid}>" + (f" ({entry.target})" if isinstance(entry.target, (discord.Member, discord.User)) else "")
+    by_bot = bot.user is not None and entry.user_id == bot.user.id
+    reason = entry.reason or ""
+    if by_bot and reason in BOT_REASONS:
+        return
+    imp_a = [r for r in added if important_role(r)]
+    imp_r = [r for r in removed if important_role(r)]
+    if imp_a or imp_r:
+        fields = [("Member", target), ("By", who(entry))]
+        if imp_a:
+            fields.append(("Added", ", ".join(_rname(r) for r in imp_a)))
+        if imp_r:
+            fields.append(("Removed", ", ".join(_rname(r) for r in imp_r)))
+        if reason:
+            fields.append(("Reason", reason))
+        qlog(log_embed("Important role change • 位", None, RED if imp_a else AMBER, fields))
+    rest_a = [r for r in added if r not in imp_a]
+    rest_r = [r for r in removed if r not in imp_r]
+    if not rest_a and not rest_r:
+        return
+    if by_bot and reason == "Role picker":
+        return picker_change(tid, rest_a, rest_r)
+    bits = [f"+{_rname(r)}" for r in rest_a] + [f"−{_rname(r)}" for r in rest_r]
+    line = f"• {target}: " + " ".join(bits) + f" • by {who(entry)}" + (f" • {reason}" if reason else "")
+    batch(("roles", entry.user_id), "Roles updated", line, C.BLUE, delay=6)
+
+
+def entry_channel_name(entry):
+    t = entry.target
+    name = getattr(entry.changes.after, "name", None) or getattr(entry.changes.before, "name", None)
+    if isinstance(t, (discord.abc.GuildChannel, discord.Thread)):
+        return t.mention, t.name
+    return (f"<#{t.id}>" if t else "?"), (name or "unknown")
+
+
+async def handle_audit(entry: discord.AuditLogEntry):
+    g, a = entry.guild, entry.action
+    by_bot = bot.user is not None and entry.user_id == bot.user.id
+    if a in SKIP_ACTIONS or not isinstance(a, AL) or a.name.startswith("unknown"):
+        return
+    if a is AL.member_role_update:
+        return log_member_roles(entry, g)
+    if by_bot and a in BOT_LOGGED:
+        return
+    reason = [("Reason", entry.reason)] if entry.reason else []
+    by = ("By", who(entry))
+
+    # channels
+    if a is AL.channel_create:
+        mention, name = entry_channel_name(entry)
+        t = getattr(entry.changes.after, "type", None)
+        cat = getattr(entry.target, "category", None)
+        return qlog(log_embed(f"Channel created • {name}", None, GREEN,
+                              [("Channel", mention), ("Type", fmt_val(t)), ("Category", cat.name if cat else "none"),
+                               by] + reason))
+    if a is AL.channel_delete:
+        _, name = entry_channel_name(entry)
+        return qlog(log_embed(f"Channel deleted • {name}", None, RED,
+                              [("Channel", f"#{name} (`{entry.target.id}`)"), by] + reason))
+    if a is AL.channel_update:
+        lines = diff_lines(entry)
+        if by_bot and all(ln.startswith("• **Slowmode") for ln in lines):
+            return  # /slowmode already logged it
+        if not lines:
+            return
+        mention, name = entry_channel_name(entry)
+        return qlog(log_embed(f"Channel updated • {name}", "\n".join(lines), AMBER,
+                              [("Channel", mention), by] + reason))
+    if a in (AL.overwrite_create, AL.overwrite_update, AL.overwrite_delete):
+        mention, name = entry_channel_name(entry)
+        return batch(("ow", entry.target.id if entry.target else 0, entry.user_id),
+                     f"Channel permissions changed • {name}", overwrite_line(entry), AMBER, delay=8,
+                     header=f"**Channel**: {mention}\n**By**: {who(entry)}\n")
+
+    # roles
+    if a is AL.role_create:
+        r = entry.target
+        name = getattr(entry.changes.after, "name", None) or getattr(r, "name", "new role")
+        perms = getattr(entry.changes.after, "permissions", None)
+        return qlog(log_embed(f"Role created • {name}", None, GREEN,
+                              [("Role", _mention(r)), ("Permissions", fmt_val(perms) if perms else "none"), by]
+                              + reason))
+    if a is AL.role_delete:
+        name = getattr(entry.changes.before, "name", None) or "unknown"
+        perms = getattr(entry.changes.before, "permissions", None)
+        return qlog(log_embed(f"Role deleted • {name}", None, RED,
+                              [("Role", f"@{name} (`{entry.target.id}`)"),
+                               ("Had permissions", fmt_val(perms) if perms else "none"), by] + reason))
+    if a is AL.role_update:
+        lines = diff_lines(entry)
+        if not lines:
+            return
+        r = entry.target
+        name = getattr(r, "name", None) or getattr(entry.changes.after, "name", None) or "role"
+        return qlog(log_embed(f"Role updated • {name}", "\n".join(lines), AMBER, [("Role", _mention(r)), by] + reason))
+
+    # members & moderation
+    if a is AL.member_update:
+        b, af = entry.changes.before, entry.changes.after
+        tgt = _mention(entry.target)
+        if hasattr(af, "nick") or hasattr(b, "nick"):
+            batch("nicks", "Nickname changes",
+                  f"• {tgt}: {fmt_val(getattr(b, 'nick', None))} → {fmt_val(getattr(af, 'nick', None))}"
+                  + ("" if entry.target and entry.user_id == entry.target.id else f" • by {who(entry)}"),
+                  GREY, delay=8)
+        if hasattr(af, "timed_out_until") or hasattr(b, "timed_out_until"):
+            until = getattr(af, "timed_out_until", None)
+            if until:
+                qlog(log_embed("Timeout", None, RED, [("Member", tgt), ("Until", fmt_val(until)), by] + reason))
+            else:
+                qlog(log_embed("Timeout removed", None, C.BLUE, [("Member", tgt), by] + reason))
+        for k, word in (("mute", "server mute"), ("deaf", "server deafen")):
+            if hasattr(af, k):
+                batch("voice-mod", "Voice moderation",
+                      f"• {tgt}: {word} {'on' if getattr(af, k) else 'off'} • by {who(entry)}", AMBER, delay=8)
+        return
+    if a is AL.kick:
+        return qlog(log_embed("Kick", None, RED, [("Member", _mention(entry.target)), by] + reason))
+    if a is AL.ban:
+        return qlog(log_embed("Ban", None, RED, [("User", _mention(entry.target)), by] + reason))
+    if a is AL.unban:
+        return qlog(log_embed("Unban", None, C.BLUE, [("User", _mention(entry.target)), by] + reason))
+    if a is AL.member_prune:
+        ex = entry.extra
+        return qlog(log_embed("Member prune", None, RED,
+                              [("Removed", str(getattr(ex, "members_removed", "?"))),
+                               ("Inactive for", f"{getattr(ex, 'delete_member_days', '?')} day(s)"), by] + reason))
+    if a is AL.message_delete:
+        ex = entry.extra
+        return batch(("moddel", entry.user_id), "Messages deleted by a moderator",
+                     f"• {getattr(ex, 'count', 1)} by {_mention(entry.target)} in "
+                     f"{_mention(getattr(ex, 'channel', None))}", AMBER, delay=10, header=f"**By**: {who(entry)}\n")
+    if a is AL.message_bulk_delete:
+        ex = entry.extra
+        return qlog(log_embed("Bulk delete", None, AMBER,
+                              [("Channel", _mention(entry.target)), ("Messages", str(getattr(ex, "count", "?"))), by]))
+    if a in (AL.member_move, AL.member_disconnect):
+        ex = entry.extra
+        what = "moved" if a is AL.member_move else "disconnected"
+        where = f" to {_mention(getattr(ex, 'channel', None))}" if a is AL.member_move else ""
+        return batch("voice-mod", "Voice moderation",
+                     f"• {getattr(ex, 'count', 1)} member(s) {what}{where} • by {who(entry)}", AMBER, delay=8)
+
+    # server
+    if a is AL.guild_update:
+        lines = diff_lines(entry)
+        if lines:
+            qlog(log_embed("Server settings changed", "\n".join(lines), AMBER, [by] + reason))
+        return
+
+    # emoji, stickers, webhooks, invites, integrations, AutoMod rules
+    simple = {AL.emoji_create: ("Emoji added", GREEN), AL.emoji_delete: ("Emoji deleted", RED),
+              AL.emoji_update: ("Emoji renamed", AMBER), AL.sticker_create: ("Sticker added", GREEN),
+              AL.sticker_delete: ("Sticker deleted", RED), AL.sticker_update: ("Sticker updated", AMBER),
+              AL.webhook_create: ("Webhook created", GREEN), AL.webhook_delete: ("Webhook deleted", RED),
+              AL.webhook_update: ("Webhook updated", AMBER), AL.invite_create: ("Invite created", GREEN),
+              AL.invite_delete: ("Invite deleted", RED), AL.invite_update: ("Invite updated", AMBER),
+              AL.automod_rule_create: ("AutoMod rule created", GREEN),
+              AL.automod_rule_delete: ("AutoMod rule deleted", RED),
+              AL.automod_rule_update: ("AutoMod rule updated", AMBER),
+              AL.bot_add: ("Bot added", RED), AL.integration_create: ("Integration added", AMBER),
+              AL.integration_delete: ("Integration removed", AMBER)}
+    if a in simple:
+        title, color = simple[a]
+        b, af = entry.changes.before, entry.changes.after
+        name = getattr(af, "name", None) or getattr(b, "name", None) or getattr(af, "code", None) \
+            or getattr(b, "code", None) or getattr(entry.target, "name", None) or ""
+        if a in (AL.emoji_create, AL.emoji_delete, AL.emoji_update, AL.sticker_create, AL.sticker_delete,
+                 AL.sticker_update):  # uploads come in bursts: one summary
+            change = f"{fmt_val(getattr(b, 'name', None))} → {name}" if a in (AL.emoji_update, AL.sticker_update) \
+                else name
+            return batch(("emoji", entry.user_id), "Emoji & stickers", f"• {title}: {change}", color, delay=10,
+                         header=f"**By**: {who(entry)}\n")
+        fields = []
+        if a in (AL.invite_create, AL.invite_delete):
+            src = af if a is AL.invite_create else b
+            fields.append(("Invite", f"discord.gg/{getattr(src, 'code', '?')} in "
+                                     f"{_mention(getattr(src, 'channel', None))}"))
+            mu, ma = getattr(src, "max_uses", None), getattr(src, "max_age", None)
+            fields.append(("Limits", f"Uses: {mu or 'unlimited'} • Expires: "
+                                     f"{fmt_delta(dt.timedelta(seconds=ma)) if ma else 'never'}"))
+        elif a in (AL.webhook_create, AL.webhook_delete):
+            src = af if a is AL.webhook_create else b
+            fields.append(("Channel", _mention(getattr(src, "channel", None))))
+        elif a in (AL.bot_add,):
+            fields.append(("Bot", _mention(entry.target)))
+        lines = diff_lines(entry) if a in (AL.emoji_update, AL.sticker_update, AL.webhook_update,
+                                           AL.automod_rule_update, AL.invite_update) else []
+        return qlog(log_embed(f"{title}" + (f" • {name}" if name else ""), "\n".join(lines) or None, color,
+                              fields + [by] + reason))
+
+    # anything else (scheduled events, stage, soundboard, onboarding…) as one quiet line
+    batch("other", "Other server changes", f"• {a.name.replace('_', ' ')} • by {who(entry)}", GREY, delay=15)
+
+
+@bot.event
+async def on_audit_log_entry_create(entry: discord.AuditLogEntry):
+    if entry.guild.id != GUILD_ID:
+        return
+    try:
+        await handle_audit(entry)
+    except Exception as ex:  # a log must never break the bot
+        print(f"logs: audit {getattr(entry.action, 'name', '?')} failed: {type(ex).__name__}: {ex}", flush=True)
+
+
+@bot.event
+async def on_guild_channel_update(before, after):
+    """Position and category moves (the audit log doesn't record reorders)."""
+    if after.guild.id != GUILD_ID:
+        return
+    if before.category_id != after.category_id:
+        batch("chanmove", "Channels moved",
+              f"• {after.mention}: {before.category.name if before.category else 'no category'} → "
+              f"{after.category.name if after.category else 'no category'}", AMBER, delay=8)
+    elif before.position != after.position:
+        batch("chanmove", "Channels moved", f"• {after.mention}: position {before.position} → {after.position}",
+              AMBER, delay=8)
+
+
+def _clip(text, n=1000):
+    text = discord.utils.escape_markdown(text or "")
+    return text if len(text) <= n else text[: n - 1] + "…"
+
+
+@bot.event
+async def on_raw_message_delete(p: discord.RawMessageDeleteEvent):
+    if p.guild_id != GUILD_ID or p.channel_id == CH["logs"]:
+        return
+    if p.message_id in BOT_DELETED:
+        return
+    m = p.cached_message
+    if m is None:
+        return batch("del-uncached", "Messages deleted",
+                     f"• <#{p.channel_id}> • message `{p.message_id}` • sent "
+                     f"<t:{int(discord.utils.snowflake_time(p.message_id).timestamp())}:f> (content not cached)",
+                     GREY, delay=10, header="Sent before my last restart, so I can't show the content.\n")
+    if m.author.bot or m.webhook_id:
+        return
+    fields = [("Author", f"{m.author.mention} ({m.author})"), ("Channel", m.channel.mention),
+              ("Sent", f"<t:{int(m.created_at.timestamp())}:f>")]
+    if m.attachments:
+        fields.append(("Attachments", "\n".join(a.filename for a in m.attachments)))
+    if m.stickers:
+        fields.append(("Stickers", ", ".join(s.name for s in m.stickers)))
+    content = m.content if bot.intents.message_content else "(Message Content intent is off)"
+    qlog(log_embed("Message deleted", _clip(content, 3500) or "*(no text)*", RED, fields))
+
+
+@bot.event
+async def on_raw_bulk_message_delete(p: discord.RawBulkMessageDeleteEvent):
+    if p.guild_id != GUILD_ID or p.channel_id == CH["logs"]:
+        return
+    cached = sorted(p.cached_messages, key=lambda m: m.id)
+    lines = [f"[{m.created_at:%Y-%m-%d %H:%M} UTC] {m.author} ({m.author.id}): {m.content}"
+             + (f" [attachments: {', '.join(a.filename for a in m.attachments)}]" if m.attachments else "")
+             for m in cached]
+    e = log_embed("Bulk delete", None, AMBER, [("Channel", f"<#{p.channel_id}>"), ("Messages", str(len(p.message_ids))),
+                                               ("With content saved", f"{len(cached)} (attached)" if cached else "0")])
+    f = discord.File(io.BytesIO("\n".join(lines).encode()), filename="deleted.txt") if cached else None
+    qlog(e, f)
+
+
+@bot.event
+async def on_raw_message_edit(p: discord.RawMessageUpdateEvent):
+    if p.guild_id != GUILD_ID or p.channel_id == CH["logs"]:
+        return
+    data = p.data or {}
+    if "content" not in data:
+        return  # embed unfurl or pin, not an edit
+    author = data.get("author") or {}
+    if author.get("bot") or data.get("webhook_id"):
+        return
+    new = data.get("content") or ""
+    old = p.cached_message.content if p.cached_message else None
+    if old == new:
+        return
+    if not bot.intents.message_content:
+        old, new = "(Message Content intent is off)", ""
+    jump = f"https://discord.com/channels/{GUILD_ID}/{p.channel_id}/{p.message_id}"
+    qlog(log_embed("Message edited", None, AMBER,
+                   [("Author", f"<@{author.get('id')}> ({author.get('username', '?')})"),
+                    ("Channel", f"<#{p.channel_id}> • [jump]({jump})"),
+                    ("Before", _clip(old, 1000) if old is not None else "*(not cached)*"),
+                    ("After", _clip(new, 1000) or "*(no text)*")]))
+
+
+@bot.event
+async def on_automod_action(ex: discord.AutoModAction):
+    if ex.guild_id != GUILD_ID:
+        return
+    key = ("automod", ex.user_id, ex.channel_id, hash(ex.content))
+    head = (f"**Member**: <@{ex.user_id}>\n**Channel**: {f'<#{ex.channel_id}>' if ex.channel_id else '—'}\n"
+            f"**Trigger**: {fmt_val(ex.rule_trigger_type)}"
+            + (f" (`{ex.matched_keyword}`)" if ex.matched_keyword else "")
+            + f"\n**Content**: {_clip(ex.content, 900) or '—'}\n")
+    batch(key, "AutoMod • Discord", f"• Action: {fmt_val(ex.action.type)}", RED, delay=3, header=head)
+
+
+def account_age(user):
+    days = (dt.datetime.now(dt.timezone.utc) - user.created_at).days
+    return f"<t:{int(user.created_at.timestamp())}:D> ({days} day{'s' if days != 1 else ''} old)", days
+
+
+async def startup_log():
+    g = bot.get_guild(GUILD_ID)
+    if g is None:
+        return
+    me = g.me
+    notes = []
+    if not me.guild_permissions.view_audit_log:
+        notes.append("• **View Audit Log is missing**: who-did-what logs are off.")
+    if not bot.intents.members:
+        notes.append("• **Server Members intent is off**: join, leave and role-check features are limited.")
+    if not bot.intents.message_content:
+        notes.append("• **Message Content intent is off**: AutoMod checks and message content in logs are off.")
+    for n in notes:
+        print("logs: " + n.replace("*", ""), flush=True)
+    on = [n for n, v in (("Members", bot.intents.members), ("Message Content", bot.intents.message_content),
+                         ("Moderation", bot.intents.moderation), ("Guilds", bot.intents.guilds),
+                         ("AutoMod", bot.intents.auto_moderation_execution)) if v]
+    qlog(log_embed("Logging online", "\n".join(notes) or "Every log source is on.", GREY if not notes else AMBER,
+                   [("Intents", ", ".join(on))]))
+
+
+def privileged_intents_enabled(token):
+    """(members, message_content) from the developer portal flags; None when it can't be checked."""
+    try:
+        r = urllib.request.urlopen(urllib.request.Request(
+            "https://discord.com/api/v10/applications/@me",
+            headers={"Authorization": f"Bot {token}", "User-Agent": "DiscordBot (mushin, 1.2)"}), timeout=15)
+        f = json.loads(r.read()).get("flags", 0)
+        return bool(f & (1 << 14 | 1 << 15)), bool(f & (1 << 18 | 1 << 19))
+    except Exception as ex:
+        print(f"intents: couldn't check the portal ({type(ex).__name__}); trying with them on", flush=True)
+        return None
+
+
+def restart_safe(reason):
+    print(f"intents: {reason}. Restarting with Members and Message Content off; turn them on in the "
+          f"Discord developer portal (Bot > Privileged Gateway Intents) for full features.", flush=True)
+    os.environ["MUSHIN_SAFE_INTENTS"] = "1"
+    os.execv(sys.executable, [sys.executable] + sys.argv)
 
 
 # ───────────────────────── startup ─────────────────────────
@@ -1246,8 +1963,23 @@ async def on_ready():
         _started = True
         await load_remote_state()
         await restore_stickies()
+        try:
+            await startup_log()
+        except Exception as ex:
+            print(f"logs: startup check failed ({type(ex).__name__}: {ex})", flush=True)
     print(f"READY as {bot.user} ({bot.user.id})", flush=True)
 
 
 if __name__ == "__main__":
-    bot.run(os.environ["DISCORD_TOKEN"])
+    TOKEN = os.environ["DISCORD_TOKEN"]
+    if not SAFE_INTENTS:
+        flags = privileged_intents_enabled(TOKEN)
+        if flags is not None and not all(flags):
+            off = [n for n, v in zip(("Server Members", "Message Content"), flags) if not v]
+            restart_safe(f"{' and '.join(off)} intent is off in the developer portal")
+    try:
+        bot.run(TOKEN)
+    except discord.PrivilegedIntentsRequired:
+        if SAFE_INTENTS:
+            raise
+        restart_safe("Discord refused the privileged intents")
