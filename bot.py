@@ -1,4 +1,4 @@
-"""Transponder Snail — Mushin Guild bot (Rell Seas). v1.2
+"""Transponder Snail — Mushin Guild bot (Rell Seas). v1.2.1
 
 Rules panel buttons, the I Acknowledge and Join Mushin buttons, role pickers, the information desk,
 welcome messages, ally/enemy panels, Rell update pings, auto-moderation, and slash commands:
@@ -83,6 +83,14 @@ def embed(title=None, desc=None, kind="Guild", color=C.BLUE, author=None):
 
 def role(guild, name):
     return discord.utils.get(guild.roles, name=name)
+
+
+def is_rank(guild, r):
+    """Associate or above on the ladder, by position, so renamed rank roles (Vice President) still count."""
+    assoc = role(guild, "Associate")
+    if assoc is None or not isinstance(r, discord.Role):
+        return isinstance(r, discord.Role) and r.name in RANKS
+    return r.position >= assoc.position and not r.managed and not r.name.startswith("━")
 
 
 def key_role(guild):
@@ -340,7 +348,7 @@ class JoinView(discord.ui.View):
             return await inter.response.send_message(
                 f"You need {key.mention} first. Read the rules in <#{CH['rules']}> and press **I Acknowledge**.",
                 ephemeral=True, allowed_mentions=NO_PINGS)
-        rank = next((r for r in m.roles if r.name in RANKS), None)
+        rank = next((r for r in m.roles if is_rank(g, r)), None)
         if rank:
             return await inter.response.send_message(f"You're already part of Mushin as {rank.mention}.",
                                                      ephemeral=True, allowed_mentions=NO_PINGS)
@@ -1268,6 +1276,12 @@ async def on_member_join(m: discord.Member):
     if len(recent_joins) >= JOIN_RAID_N:
         q = role(m.guild, "Quorum")
         await log(m.guild, "Possible raid", f"{len(recent_joins)} joins in the last {JOIN_RAID_SECS}s.", RED, ping=q)
+    trav = role(m.guild, "Traveler")
+    if trav is not None and not m.bot and trav not in m.roles and not any(is_rank(m.guild, r) for r in m.roles):
+        try:  # everyone starts as a Traveler until they press Join Mushin
+            await m.add_roles(trav, reason="New member: Traveler")
+        except discord.HTTPException as ex:
+            print(f"join: couldn't give Traveler to {m.id} ({ex})", flush=True)
     created, age_days = account_age(m)
     qlog(log_embed("Member joined" + (" • new account" if age_days < 3 else ""), None, AMBER if age_days < 3 else GREEN,
                    [("Member", f"{m.mention} ({m})"), ("Account created", created),
@@ -1304,7 +1318,7 @@ LOG_SEND_GAP = 1.2
 GREEN = 0x3DDC84
 DANGER_PERMS = ("administrator", "manage_guild", "manage_roles", "manage_channels", "ban_members", "kick_members",
                 "moderate_members", "manage_messages", "manage_webhooks", "mention_everyone")
-BOT_REASONS = ("Acknowledged the rules", "Joined Mushin")  # already logged by the button itself
+BOT_REASONS = ("Acknowledged the rules", "Joined Mushin", "New member: Traveler")  # already logged by the button itself
 SKIP_ACTIONS = {AL.thread_create, AL.thread_update, AL.message_pin, AL.message_unpin, AL.automod_block_message,
                 AL.automod_flag_message, AL.automod_timeout_member, AL.app_command_permission_update}
 for _n in ("automod_quarantine_user", "home_settings_create", "home_settings_update"):
@@ -1449,7 +1463,8 @@ def perm_diff(before, after):
 
 
 LABELS = {"name": "Name", "topic": "Topic", "slowmode_delay": "Slowmode (s)", "nsfw": "Age-restricted",
-          "colour": "Color", "color": "Color", "hoist": "Shown separately", "mentionable": "Mentionable",
+          "colour": "Color", "color": "Color", "secondary_colour": "Secondary color",
+          "secondary_color": "Secondary color", "tertiary_colour": "Tertiary color", "tertiary_color": "Tertiary color", "hoist": "Shown separately", "mentionable": "Mentionable",
           "icon": "Icon", "banner": "Banner", "splash": "Invite splash", "verification_level": "Verification level",
           "explicit_content_filter": "Content filter", "default_notifications": "Default notifications",
           "afk_channel": "AFK channel", "afk_timeout": "AFK timeout", "system_channel": "System channel",
@@ -1474,6 +1489,8 @@ def diff_lines(entry, skip=()):
             continue
         seen.update((k, label))
         b, a = getattr(before, k, None), getattr(after, k, None)
+        if k != "permissions" and fmt_val(b) == fmt_val(a):
+            continue  # Discord sends unchanged fields (secondary/tertiary role colors) with some updates
         if k == "permissions":
             out.append(f"• **Permissions**: {perm_diff(b, a)}")
             continue
@@ -1514,7 +1531,7 @@ def overwrite_line(entry):
 def important_role(r):
     if not isinstance(r, discord.Role):
         return False
-    if r.name in RANKS or r.name in STAFF_ROLES:
+    if r.name in RANKS or r.name in STAFF_ROLES or is_rank(r.guild, r):
         return True
     return any(getattr(r.permissions, p, False) for p in DANGER_PERMS)
 
