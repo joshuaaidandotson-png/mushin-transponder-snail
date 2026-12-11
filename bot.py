@@ -1,4 +1,4 @@
-"""Transponder Snail — Mushin Guild bot (Rell Seas). v1.2.1
+"""Transponder Snail — Mushin Guild bot (Rell Seas). v1.3
 
 Rules panel buttons, the I Acknowledge and Join Mushin buttons, role pickers, the information desk,
 welcome messages, ally/enemy panels, Rell update pings, auto-moderation, and slash commands:
@@ -10,6 +10,10 @@ v1.2: /lock silences every role below Executive (only Executive and above can st
 the exact earlier overwrites from a snapshot in the state message; full server logging to 審・void-century
 (channels, roles, members, moderation done anywhere, messages, server settings, emoji/stickers/webhooks/invites,
 AutoMod) built on the audit log, batched so it never spams.
+v1.3: rank categories (The Sovereign / The Calamity / The Power) kept in step with ranks; contract board for allies
+and enemies (one select menu per panel, one card per contract) fed by /contract and /bounty; /rank /role /support
+/info /audit /mission (was /order) /event /giveaway; /wiki and /verify are registered but wait on the official wiki
+and the Mushin Roblox group.
 Token comes from the DISCORD_TOKEN environment variable.
 """
 import os
@@ -23,6 +27,7 @@ import asyncio
 import datetime as dt
 from collections import defaultdict, deque
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
@@ -41,6 +46,9 @@ CH = {
     "orders": 1579775316732149770,
     "rell_updates": 1571648350120443904,
     "logs": 1571649049138954260,  # 審・void-century
+    "support": 1579775536908210186,  # 援・support-request (/support sos)
+    "reps": 1580841249022148648,  # 使・representatives (/support asos)
+    "events": 1571648368839491674,  # 祭・events (/event, /giveaway)
 }
 KEY_ROLE_ID = 1579752546153664572
 KEY_ROLE = "Mushin Key"
@@ -61,8 +69,31 @@ PRESENCE = "Waiting for Rell Seas to Release"
 PANEL_TITLES = {C.WELCOME_TITLE, C.RULES_TITLE, C.ACK_TITLE, C.APPLY_TITLE, C.ROLES_TITLE, C.INFO_TITLE,
                 C.ALLIES_TITLE, C.ENEMIES_TITLE, STICKY_TITLE}
 RED, AMBER, GREY = 0xE5484D, 0xF5A524, 0x8A8F98
-LOG_VERSION = "v1.2"  # log embeds; panels stay on C.VERSION
+LOG_VERSION = "v1.3"  # log embeds; panels carry their own footer version
 EXEC_ROLE_ID = 1567852160526323832
+ALLY_REP_ROLE_ID = 1567852168231522378
+PROTECTED_ROLE_IDS = {1580706071348121781, 1567859713876557824}  # PX-01, Transponder Snail
+# rank ladder (role ids, name fallback) and the Authority category each rank belongs to
+RANK_IDS = {"President": 1567848788377215037, "Vice President": 1579753639864438876, "Quorum": 1567849012940382268,
+            "Executive": 1567852160526323832, "Trustee": 1567862129061793922, "Enforcer": 1567852151944908901,
+            "Agent": 1567852157275996162, "Associate": 1567852154687979641}
+CATEGORIES = {  # key: (role name, role id, ranks in it, Roblox group rank name)
+    "sovereign": ("The Sovereign", 1580784580107968512, ("President", "Vice President", "Quorum"), "Sovereign"),
+    "calamity": ("The Calamity", 1580797269832368128, ("Executive", "Trustee"), "Calamity"),
+    "power": ("The Power", 1580797271778398228, ("Enforcer", "Agent", "Associate"), "Power"),
+}
+CATEGORY_IDS = {v[1] for v in CATEGORIES.values()}
+MASTERY_DIVIDER = "極・Mastery"
+CUSTOM_DIVIDER = "戯・Custom"
+SPECIAL_DIVIDER = "特・Special"
+STAFF_DIVIDER = "職・Staff"
+HONORS_DIVIDER = "賞・Honors"
+# Roblox: the Mushin group doesn't exist yet. Set ROBLOX_GROUP_ID (and a holder login) to switch on /verify and sync.
+ROBLOX_GROUP_ID = None
+ROBLOX_HOLDER = "themushinguild"
+RANK_COOLDOWN = 30      # seconds between /rank uses, per ranker
+SUPPORT_COOLDOWN = 120  # seconds between /support calls, per caller
+CENTRAL = "America/Chicago"
 LOCK_PERMS = ("send_messages", "send_messages_in_threads", "add_reactions")
 
 SAFE_INTENTS = os.environ.get("MUSHIN_SAFE_INTENTS") == "1"  # set when a privileged intent is off in the portal
@@ -90,7 +121,53 @@ def is_rank(guild, r):
     assoc = role(guild, "Associate")
     if assoc is None or not isinstance(r, discord.Role):
         return isinstance(r, discord.Role) and r.name in RANKS
-    return r.position >= assoc.position and not r.managed and not r.name.startswith("━")
+    return (r.position >= assoc.position and not r.managed and not r.name.startswith("━")
+            and r.id not in CATEGORY_IDS and r.id not in PROTECTED_ROLE_IDS)
+
+
+def rank_role(guild, name):
+    rid = RANK_IDS.get(name)
+    return (guild.get_role(rid) if rid else None) or role(guild, name) or role(guild, name.replace(" ", "-"))
+
+
+def top_rank(member):
+    """The member's highest rank role on the ladder, or None."""
+    ranks = [r for r in getattr(member, "roles", []) if is_rank(member.guild, r)]
+    return max(ranks, key=lambda r: r.position) if ranks else None
+
+
+def category_role(guild, key):
+    name, rid, _, _ = CATEGORIES[key]
+    return guild.get_role(rid) or role(guild, name)
+
+
+def category_for_rank(guild, rank):
+    """Category key for a rank role: by name first, then by where it sits on the ladder."""
+    if rank is None:
+        return None
+    for key, (_, _, ranks, _) in CATEGORIES.items():
+        if rank.name in ranks or rank.name.replace("-", " ") in ranks or rank.id in {RANK_IDS.get(n) for n in ranks}:
+            return key
+    for key in ("sovereign", "calamity", "power"):  # renamed rank: place it by position against the ladder
+        lowest = min((r for r in (rank_role(guild, n) for n in CATEGORIES[key][2]) if r), key=lambda r: r.position,
+                     default=None)
+        if lowest is not None and rank.position >= lowest.position:
+            return key
+    return None
+
+
+def divider_section(guild, label):
+    """Roles under the divider whose name contains label (stops at the next divider)."""
+    ordered = sorted(guild.roles, key=lambda r: -r.position)
+    out, inside = [], False
+    for r in ordered:
+        if r.name.startswith("━"):
+            if inside:
+                break
+            inside = label in r.name
+        elif inside and not r.managed and not r.is_default():
+            out.append(r)
+    return out
 
 
 def key_role(guild):
@@ -172,14 +249,21 @@ async def get_member(guild, uid):
 
 
 # ───────────────────────── persistent state ─────────────────────────
-DEFAULT_STATE = {"warns": {}, "mwarns": {}, "stickies": {}, "locks": {}}
+DEFAULT_STATE = {"warns": {}, "mwarns": {}, "stickies": {}, "locks": {},
+                 # v1.3
+                 "contracts": {},   # contract id -> contract (allies, enemies, misc, bounties)
+                 "audit": [],       # staff actions done through the bot: {"u", "a", "t", "d", "ts"}
+                 "giveaways": {},   # giveaway id -> {"ch", "msg", "prize", "w", "end", "host", "req", "e": [...]}
+                 "roblox": {},      # member id -> {"name", "id"} once /verify is live
+                 "meta": {}}        # one-time migrations and counters
+AUDIT_MAX = 1500
 
 
 def _merge(s):
-    out = {k: (dict(v) if isinstance(v, dict) else v) for k, v in DEFAULT_STATE.items()}
+    out = {k: (type(v)(v) if isinstance(v, (dict, list)) else v) for k, v in DEFAULT_STATE.items()}
     if isinstance(s, dict):
-        for k in DEFAULT_STATE:
-            if isinstance(s.get(k), dict):
+        for k, v in DEFAULT_STATE.items():
+            if isinstance(s.get(k), type(v)):
                 out[k] = s[k]
     return out
 
@@ -293,6 +377,15 @@ async def state_ready():
         pass
 
 
+def audit(user_id, action, target_id=None, detail=""):
+    """Record a staff action done through the bot, for /audit."""
+    STATE["audit"].append({"u": int(user_id), "a": action, "t": int(target_id) if target_id else None,
+                           "d": (detail or "")[:200], "ts": int(time.time())})
+    if len(STATE["audit"]) > AUDIT_MAX:
+        del STATE["audit"][: len(STATE["audit"]) - AUDIT_MAX]
+    save_state()
+
+
 # ───────────────────────── rules 規 ─────────────────────────
 class RuleButton(discord.ui.DynamicItem[discord.ui.Button], template=r"mushin:rule:(?P<key>\w+)"):
     def __init__(self, key):
@@ -354,14 +447,16 @@ class JoinView(discord.ui.View):
                                                      ephemeral=True, allowed_mentions=NO_PINGS)
         await inter.response.defer()
         assoc, trav = role(g, "Associate"), role(g, "Traveler")
+        power = category_role(g, "power")
         try:
             if assoc:
-                await m.add_roles(assoc, reason="Joined Mushin")
+                await m.add_roles(*[r for r in (assoc, power) if r], reason="Joined Mushin")
             if trav and trav in m.roles:
                 await m.remove_roles(trav, reason="Joined Mushin")
         except discord.HTTPException:
             return await inter.followup.send("I couldn't update your roles. Please contact an Executive.",
                                              ephemeral=True)
+        await roblox_accept_join(m)  # no-op until the Mushin Roblox group exists
         await log(g, "New guild member", f"{m.mention} joined Mushin as {assoc.mention if assoc else 'Associate'}.")
 
 
@@ -464,14 +559,29 @@ class InfoButton(discord.ui.DynamicItem[discord.ui.Button], template=r"mushin:in
         await inter.response.send_message(embed=e, ephemeral=True, allowed_mentions=NO_PINGS)
 
 
-# ───────────────────────── allies 友 / enemies 敵 ─────────────────────────
+# ───────────────────────── allies 友 / enemies 敵: the contract board (v1.3) ─────────────────────────
+# Each panel keeps its banner and intro, lists its contracts by name, and carries one select menu: picking a
+# contract opens its full card privately. Contracts live in the state message; every change is also written to
+# 審・void-century as before, and the old v1.2 entry buttons keep answering on any message that still has them.
 LISTS = {
     "allies": (C.ALLIES_TITLE, C.ALLIES_LIST, discord.ButtonStyle.primary, "Allies"),
     "enemies": (C.ENEMIES_TITLE, C.ENEMIES_LIST, discord.ButtonStyle.danger, "Enemies"),
 }
+BOARD_VERSION = "v1.3"
+MISC_COLOR = 0xB9A7FF
+CONTRACT_TYPES = {  # type: (board, label, color, emoji)
+    "ally": ("allies", "Alliance", C.BLUE, "🤝"),
+    "misc": ("allies", "Agreement", MISC_COLOR, "📜"),
+    "enemy": ("enemies", "Kill on Sight", RED, "⚔️"),
+}
+MISC_LIST = "Other Agreements"
+BOARD_SHOWN = 10   # names listed in the panel text; the menu holds them all
+BOARD_PAGE = 25    # options per select menu
+BOARD_LOCKS = {"allies": asyncio.Lock(), "enemies": asyncio.Lock()}
 
 
 class EntryButton(discord.ui.DynamicItem[discord.ui.Button], template=r"mushin:entry:(?P<kind>allies|enemies):(?P<log>\d+)"):
+    """v1.2 entry buttons (kept so any old message still answers)."""
     def __init__(self, kind, log_id, label="Entry"):
         super().__init__(discord.ui.Button(label=label[:80], style=LISTS[kind][2],
                                            custom_id=f"mushin:entry:{kind}:{log_id}"))
@@ -482,6 +592,10 @@ class EntryButton(discord.ui.DynamicItem[discord.ui.Button], template=r"mushin:e
         return cls(match["kind"], match["log"], item.label or "Entry")
 
     async def callback(self, inter):
+        c = next((x for x in STATE["contracts"].values() if x.get("log") == self.log_id), None)
+        if c is not None:
+            return await inter.response.send_message(embed=contract_card(c), ephemeral=True,
+                                                     allowed_mentions=NO_PINGS)
         try:
             src = await chan(inter.guild, "logs").fetch_message(self.log_id)
             data = src.embeds[0]
@@ -508,44 +622,197 @@ def banner_file(kind):
     return (discord.File(path, filename=name), name) if os.path.exists(path) else (None, None)
 
 
-async def update_list(guild, kind, name, add_log_id=None):
-    """Add (add_log_id set) or remove an entry on the panel. Returns (ok, message, removed_log_id)."""
-    title, heading, _, _ = LISTS[kind]
-    panel = await find_panel(chan(guild, kind), title)
-    if panel is None:
-        return False, "Couldn't find the panel.", None
-    entries = []  # (label, log id)
-    for row in panel.components:
-        for c in getattr(row, "children", []):
-            m = re.fullmatch(r"mushin:entry:\w+:(\d+)", getattr(c, "custom_id", None) or "")
-            if m:
-                entries.append((c.label, int(m[1])))
-    match = next((x for x in entries if x[0].lower() == name.lower()[:80]), None)
-    removed = None
-    if add_log_id:
-        if match:
-            return False, f"**{name}** is already listed.", None
-        if len(entries) >= 25:
-            return False, "The panel is full (25 entries). Remove one first.", None
-        entries.append((name[:80], add_log_id))
+def contract_board(c):
+    return CONTRACT_TYPES.get(c.get("type"), ("allies",))[0]
+
+
+def contract_label(c):
+    if c.get("type") == "enemy" and c.get("reward"):
+        return "Bounty"
+    return CONTRACT_TYPES.get(c.get("type"), (None, "Contract"))[1]
+
+
+def contract_emoji(c):
+    if c.get("type") == "enemy" and c.get("reward"):
+        return "💰"
+    return CONTRACT_TYPES.get(c.get("type"), (None, None, None, "📜"))[3]
+
+
+def board_contracts(kind):
+    order = {"ally": 0, "misc": 1, "enemy": 0}
+    items = [c for c in STATE["contracts"].values() if contract_board(c) == kind]
+    return sorted(items, key=lambda c: (order.get(c.get("type"), 2), c.get("t", 0), c.get("name", "").lower()))
+
+
+def find_contract(name, kind=None, types=None):
+    key = (name or "").strip().lower()
+    for c in STATE["contracts"].values():
+        if c.get("name", "").strip().lower() != key:
+            continue
+        if kind and contract_board(c) != kind:
+            continue
+        if types and c.get("type") not in types:
+            continue
+        return c
+    return None
+
+
+def new_contract_id():
+    n = int(STATE["meta"].get("next_contract", 1))
+    while f"c{n}" in STATE["contracts"]:
+        n += 1
+    STATE["meta"]["next_contract"] = n + 1
+    return f"c{n}"
+
+
+def _bullet_list(items, fmt):
+    lines = [f"• {fmt(c)}" for c in items[:BOARD_SHOWN]]
+    if len(items) > BOARD_SHOWN:
+        lines.append(f"• …and {len(items) - BOARD_SHOWN} more in the menu below")
+    return "\n".join(lines) or "• N/A"
+
+
+def board_description(kind, base, items):
+    heading = LISTS[kind][1]
+    if kind == "allies":
+        allies = [c for c in items if c.get("type") == "ally"]
+        misc = [c for c in items if c.get("type") == "misc"]
+        text = base + f"\n\n**{heading}**\n" + _bullet_list(allies, lambda c: c["name"])
+        if misc:
+            text += f"\n\n**{MISC_LIST}**\n" + _bullet_list(misc, lambda c: c["name"])
     else:
-        if not match:
-            return False, f"**{name}** isn't on the list.", None
-        entries.remove(match)
-        removed = match[1]
-    e = panel.embeds[0]
-    base = (e.description or "").split(f"\n\n**{heading}**\n")[0]
-    e.description = base + f"\n\n**{heading}**\n" + ("\n".join(f"• {lbl}" for lbl, _ in entries) or "• N/A")
+        text = base + f"\n\n**{heading}**\n" + _bullet_list(
+            items, lambda c: c["name"] + (" • 💰 Bounty" if c.get("reward") else ""))
+    if items:
+        text += "\n\n*Pick a contract from the menu below to read its terms.*"
+    return text[:4096]
+
+
+def board_select(kind, page, items):
+    placeholder = "Read an alliance or agreement…" if kind == "allies" else "Read an enemy contract…"
+    if page:
+        placeholder = f"More contracts ({page * BOARD_PAGE + 1}–{page * BOARD_PAGE + len(items)})…"
+    opts = []
+    for c in items:
+        detail = (c.get("details") or c.get("contract") or "").replace("\n", " ").strip()
+        desc = contract_label(c) + (f" • {detail}" if detail else "")
+        opts.append(discord.SelectOption(label=c["name"][:100], value=c["id"], description=desc[:100],
+                                         emoji=contract_emoji(c)))
+    return discord.ui.Select(custom_id=f"mushin:board:{kind}:{page}", placeholder=placeholder, min_values=1,
+                             max_values=1, options=opts)
+
+
+def board_pages(kind):
+    items = board_contracts(kind)
+    return [items[i:i + BOARD_PAGE] for i in range(0, len(items), BOARD_PAGE)]
+
+
+def board_view(kind):
     view = discord.ui.View(timeout=None)
-    for lbl, lid in entries:
-        view.add_item(EntryButton(kind, lid, lbl))
-    f, fname = banner_file(kind)
-    if f is not None:
-        e.set_image(url=f"attachment://{fname}")
-        await panel.edit(embed=e, view=view, attachments=[f])
-    else:
-        await panel.edit(embed=e, view=view)  # leaves the current attachments untouched
-    return True, "", removed
+    pages = board_pages(kind)
+    if not pages:
+        return view
+    view.add_item(BoardSelect(kind, 0, board_select(kind, 0, pages[0])))
+    for p in range(1, min(len(pages), 6)):
+        view.add_item(BoardPageButton(kind, p))
+    return view
+
+
+def contract_card(c):
+    kind = contract_board(c)
+    color = RED if c.get("type") == "enemy" else CONTRACT_TYPES.get(c.get("type"), (0, 0, C.BLUE))[2]
+    e = embed(c["name"][:256], None, LISTS[kind][3], color,
+              author=f"{LISTS[kind][0].split(' • ')[0]} • {contract_label(c)}")
+    e.add_field(name="Contract", value=f"{contract_emoji(c)} {contract_label(c)} • Active", inline=True)
+    if c.get("t"):
+        e.add_field(name="Since", value=f"<t:{int(c['t'])}:D>", inline=True)
+    if c.get("by"):
+        e.add_field(name="Signed by", value=f"<@{c['by']}>", inline=True)
+    if c.get("reward"):
+        e.add_field(name="Bounty", value=c["reward"][:1024], inline=False)
+    if c.get("roblox"):
+        e.add_field(name="Roblox", value=c["roblox"][:1024], inline=True)
+    if c.get("discord_id"):
+        e.add_field(name="Discord", value=f"<@{c['discord_id']}>", inline=True)
+    for key, label in (("details", "Details"), ("contract", "Terms"), ("links", "Links"),
+                       ("reps", "Representatives")):
+        if c.get(key):
+            e.add_field(name=label, value=c[key][:1024], inline=False)
+    if c.get("mt") and c.get("mt") != c.get("t"):
+        e.add_field(name="Last modified", value=f"<t:{int(c['mt'])}:R>", inline=False)
+    return e
+
+
+class BoardSelect(discord.ui.DynamicItem[discord.ui.Select], template=r"mushin:board:(?P<kind>allies|enemies):(?P<page>\d+)"):
+    def __init__(self, kind, page, select=None):
+        super().__init__(select or discord.ui.Select(custom_id=f"mushin:board:{kind}:{page}"))
+        self.kind, self.page = kind, int(page)
+
+    @classmethod
+    async def from_custom_id(cls, inter, item, match):
+        return cls(match["kind"], match["page"], item)
+
+    async def callback(self, inter):
+        values = (inter.data or {}).get("values", [])
+        c = STATE["contracts"].get(values[0]) if values else None
+        if c is None:
+            await inter.response.send_message("That contract has ended or was changed. Pick again from the panel.",
+                                              ephemeral=True)
+        else:
+            await inter.response.send_message(embed=contract_card(c), ephemeral=True, allowed_mentions=NO_PINGS)
+        if inter.message is not None and not inter.message.flags.ephemeral:
+            try:  # clear the picked option so the same contract can be opened again
+                await inter.message.edit(view=board_view(self.kind))
+            except discord.HTTPException:
+                pass
+
+
+class BoardPageButton(discord.ui.DynamicItem[discord.ui.Button], template=r"mushin:boardpg:(?P<kind>allies|enemies):(?P<page>\d+)"):
+    def __init__(self, kind, page):
+        start = int(page) * BOARD_PAGE + 1
+        super().__init__(discord.ui.Button(label=f"Contracts {start}–{start + BOARD_PAGE - 1}",
+                                           style=discord.ButtonStyle.secondary,
+                                           custom_id=f"mushin:boardpg:{kind}:{page}"))
+        self.kind, self.page = kind, int(page)
+
+    @classmethod
+    async def from_custom_id(cls, inter, item, match):
+        return cls(match["kind"], match["page"])
+
+    async def callback(self, inter):
+        pages = board_pages(self.kind)
+        if self.page >= len(pages):
+            return await inter.response.send_message("That page is empty now.", ephemeral=True)
+        view = discord.ui.View(timeout=300)
+        view.add_item(BoardSelect(self.kind, self.page, board_select(self.kind, self.page, pages[self.page])))
+        await inter.response.send_message(view=view, ephemeral=True)
+
+
+async def render_board(guild, kind):
+    """Rebuild a panel from the contracts in state. Returns True when the panel was edited."""
+    async with BOARD_LOCKS[kind]:
+        title, heading, _, label = LISTS[kind]
+        ch = chan(guild, kind)
+        panel = await find_panel(ch, title) if ch else None
+        if panel is None:
+            print(f"board: couldn't find the {kind} panel", flush=True)
+            return False
+        e = panel.embeds[0]
+        base = (e.description or "").split(f"\n\n**{heading}**\n")[0]
+        e.description = board_description(kind, base, board_contracts(kind))
+        e.set_footer(text=f"Mushin • {label} • {BOARD_VERSION}")
+        view = board_view(kind)
+        f, fname = banner_file(kind)
+        try:
+            if f is not None:
+                e.set_image(url=f"attachment://{fname}")
+                await panel.edit(embed=e, view=view, attachments=[f])
+            else:
+                await panel.edit(embed=e, view=view)  # leaves the current attachments untouched
+        except discord.HTTPException as ex:
+            print(f"board: couldn't edit the {kind} panel ({ex})", flush=True)
+            return False
+        return True
 
 
 async def rep_members(guild, text):
@@ -557,72 +824,286 @@ async def rep_members(guild, text):
     return out
 
 
-@bot.tree.command(name="ally", description="Add or remove an allied guild on the allies panel")
-@app_commands.describe(action="Add or remove", guild="Guild or group name", details="Guild details",
-                       representatives="Their representatives (mention them)")
-@app_commands.choices(action=[app_commands.Choice(name="add", value="add"),
-                              app_commands.Choice(name="remove", value="remove")])
-@rank_at_least("Quorum")
-async def ally(inter: discord.Interaction, action: app_commands.Choice[str], guild: str,
-               details: str = "", representatives: str = ""):
-    await inter.response.defer(ephemeral=True)
-    g, rep = inter.guild, role(inter.guild, ALLY_REP_ROLE)
-    if action.value == "add":
-        src = await log(g, f"Ally added • {guild}", f"By {inter.user.mention}", C.BLUE,
-                        [("Details", details or "—"), ("Representatives", representatives or "—")])
-        if src is None:
-            return await inter.followup.send("Couldn't write the entry to the log channel.", ephemeral=True)
-        ok, msg, _ = await update_list(g, "allies", guild, src.id)
-        if ok and rep:
-            for m in await rep_members(g, representatives):
-                await m.add_roles(rep, reason=f"Ally representative for {guild}")
-    else:
-        ok, msg, old = await update_list(g, "allies", guild)
-        if ok:
-            reps = ""
+def rep_ids_elsewhere(exclude_id):
+    """Members who represent any other active alliance (they keep Allied Representative)."""
+    ids = set()
+    for c in STATE["contracts"].values():
+        if c.get("id") != exclude_id and c.get("type") == "ally":
+            ids.update(int(x) for x in re.findall(r"<@!?(\d+)>", c.get("reps") or ""))
+    return ids
+
+
+async def sync_reps(guild, c, old_reps, new_reps):
+    """Allied Representative follows the representatives named on alliance contracts."""
+    rep = guild.get_role(ALLY_REP_ROLE_ID) or role(guild, ALLY_REP_ROLE)
+    if rep is None or c.get("type") != "ally":
+        return
+    old_ids = {int(x) for x in re.findall(r"<@!?(\d+)>", old_reps or "")}
+    new_ids = {int(x) for x in re.findall(r"<@!?(\d+)>", new_reps or "")}
+    keep = rep_ids_elsewhere(c.get("id"))
+    for uid in new_ids - old_ids:
+        m = await get_member(guild, uid)
+        if m and not m.bot and rep not in m.roles:
             try:
-                src = await chan(g, "logs").fetch_message(old)
-                reps = next((f.value for f in src.embeds[0].fields if f.name == "Representatives"), "")
-            except (discord.HTTPException, IndexError):
+                await m.add_roles(rep, reason=f"Ally representative for {c['name']}")
+            except discord.HTTPException:
                 pass
-            if rep:
-                for m in await rep_members(g, reps):
-                    await m.remove_roles(rep, reason=f"Alliance with {guild} removed")
-            await log(g, f"Ally removed • {guild}", f"By {inter.user.mention}")
-    c = chan(g, "allies")
-    await inter.followup.send(f"**{guild}** {'added to' if action.value == 'add' else 'removed from'} {c.mention}."
-                              if ok else msg, ephemeral=True)
+    for uid in old_ids - new_ids - keep:
+        m = await get_member(guild, uid)
+        if m and rep in m.roles:
+            try:
+                await m.remove_roles(rep, reason=f"No longer representing {c['name']}")
+            except discord.HTTPException:
+                pass
 
 
-@bot.tree.command(name="kos", description="Add or remove a Kill-on-Sight target on the enemies panel")
-@app_commands.describe(action="Add or remove", target="Player, crew or organization", details="Why they're KoS",
-                       representatives="Their representatives or members", bounty="Optional bounty for proof of kill")
-@app_commands.choices(action=[app_commands.Choice(name="add", value="add"),
-                              app_commands.Choice(name="remove", value="remove")])
-@rank_at_least("Executive")
-async def kos(inter: discord.Interaction, action: app_commands.Choice[str], target: str, details: str = "",
-              representatives: str = "", bounty: str = ""):
+def contract_fields(c):
+    out = [("Type", contract_label(c))]
+    for key, label in (("details", "Details"), ("contract", "Terms"), ("links", "Links"), ("reps", "Representatives"),
+                       ("reward", "Bounty"), ("roblox", "Roblox")):
+        if c.get(key):
+            out.append((label, c[key]))
+    if c.get("discord_id"):
+        out.append(("Discord", f"<@{c['discord_id']}>"))
+    return out
+
+
+async def contract_name_autocomplete(inter: discord.Interaction, current: str):
+    kind = getattr(inter.namespace, "type", None)
+    cur = (current or "").lower()
+    out = []
+    for c in sorted(STATE["contracts"].values(), key=lambda c: c.get("name", "").lower()):
+        if kind and c.get("type") != kind:
+            continue
+        if cur in c.get("name", "").lower():
+            out.append(app_commands.Choice(name=f"{c['name']} ({contract_label(c)})"[:100], value=c["name"][:100]))
+    return out[:25]
+
+
+@bot.tree.command(name="contract", description="Create, modify or end an alliance, enemy or other contract")
+@app_commands.rename(ctype="type", organization="organization", terms="contract")
+@app_commands.describe(ctype="Ally, enemy or another kind of agreement", action="Create, modify or terminate",
+                       organization="Organization or player", details="Who they are / why",
+                       terms="The terms of the contract", links="Links (server invite, group, proof)",
+                       representatives="Their representative(s); mention them")
+@app_commands.choices(ctype=[app_commands.Choice(name="ally", value="ally"),
+                             app_commands.Choice(name="enemy", value="enemy"),
+                             app_commands.Choice(name="misc", value="misc")],
+                      action=[app_commands.Choice(name="create", value="create"),
+                              app_commands.Choice(name="modify", value="modify"),
+                              app_commands.Choice(name="terminate", value="terminate")])
+@app_commands.autocomplete(organization=contract_name_autocomplete)
+@rank_at_least("Quorum")
+async def contract_cmd(inter: discord.Interaction, ctype: app_commands.Choice[str], action: app_commands.Choice[str],
+                       organization: str, details: str = "", terms: str = "", links: str = "",
+                       representatives: str = ""):
     await inter.response.defer(ephemeral=True)
-    g = inter.guild
-    if action.value == "add":
-        fields = [("Details", details or "—"), ("Representatives", representatives or "—")]
-        if bounty:
-            fields.append(("Bounty", bounty))
-        src = await log(g, f"KoS added • {target}", f"By {inter.user.mention}", RED, fields)
-        if src is None:
-            return await inter.followup.send("Couldn't write the entry to the log channel.", ephemeral=True)
-        ok, msg, _ = await update_list(g, "enemies", target, src.id)
+    await state_ready()
+    g, t, name = inter.guild, ctype.value, organization.strip()[:100]
+    kind = CONTRACT_TYPES[t][0]
+    existing = find_contract(name, kind=kind)
+    now = int(time.time())
+    if action.value == "create":
+        if existing:
+            return await inter.followup.send(f"**{existing['name']}** already has a contract on "
+                                             f"{chan(g, kind).mention}. Use action **modify** to change it.",
+                                             ephemeral=True)
+        c = {"id": new_contract_id(), "type": t, "name": name, "details": details[:1000], "contract": terms[:1000],
+             "links": links[:1000], "reps": representatives[:1000], "by": inter.user.id, "t": now, "mt": now}
+        src = await log(g, f"Contract created • {name}", f"By {inter.user.mention}", CONTRACT_TYPES[t][2],
+                        contract_fields(c))
+        c["log"] = src.id if src else None
+        STATE["contracts"][c["id"]] = c
+        save_state()
+        await sync_reps(g, c, "", c["reps"])
+        word = "created"
+    elif action.value == "modify":
+        if not existing or existing.get("type") != t:
+            return await inter.followup.send(f"There's no {t} contract named **{name}**.", ephemeral=True)
+        c, old_reps = existing, existing.get("reps", "")
+        changes = []
+        for key, val in (("details", details), ("contract", terms), ("links", links), ("reps", representatives)):
+            if val:
+                new = "" if val.strip().lower() in ("none", "-", "clear") else val[:1000]
+                if new != c.get(key, ""):
+                    c[key] = new
+                    changes.append(key)
+        if not changes:
+            return await inter.followup.send("Nothing to change. Fill in the fields you want to update "
+                                             "(type **none** to clear one).", ephemeral=True)
+        c["mt"] = now
+        save_state()
+        await sync_reps(g, c, old_reps, c.get("reps", ""))
+        await log(g, f"Contract modified • {c['name']}", f"By {inter.user.mention}\nChanged: "
+                  + ", ".join({"contract": "terms", "reps": "representatives"}.get(k, k) for k in changes),
+                  AMBER, contract_fields(c))
+        word = "modified"
     else:
-        ok, msg, _ = await update_list(g, "enemies", target)
-        if ok:
-            await log(g, f"KoS removed • {target}", f"By {inter.user.mention}")
-    c = chan(g, "enemies")
-    await inter.followup.send(f"**{target}** {'added to' if action.value == 'add' else 'removed from'} {c.mention}."
-                              if ok else msg, ephemeral=True)
+        if not existing or existing.get("type") != t:
+            return await inter.followup.send(f"There's no {t} contract named **{name}**.", ephemeral=True)
+        c = STATE["contracts"].pop(existing["id"])
+        save_state()
+        await sync_reps(g, c, c.get("reps", ""), "")
+        await delete_poster(g, c)
+        await log(g, f"Contract terminated • {c['name']}", f"By {inter.user.mention}", GREY, contract_fields(c))
+        word = "terminated"
+    audit(inter.user.id, f"contract {word}", None, f"{t}: {c['name']}")
+    ok = await render_board(g, kind)
+    await inter.followup.send(f"Contract {word}: **{c['name']}** ({contract_label(c)})."
+                              + (f" {chan(g, kind).mention} is updated." if ok else
+                                 " The panel couldn't be updated; ask a Quorum member to check it."),
+                              ephemeral=True, allowed_mentions=NO_PINGS)
 
 
-# ───────────────────────── orders 命 ─────────────────────────
+# ───────────────────────── bounties 懸 ─────────────────────────
+BOUNTY_TITLE = "Mushin's Bounty • 懸"
+
+
+async def roblox_lookup(username):
+    """Public Roblox lookup: {"id", "name", "display", "avatar"} or None."""
+    try:
+        timeout = aiohttp.ClientTimeout(total=8)
+        async with aiohttp.ClientSession(timeout=timeout) as s:
+            async with s.post("https://users.roblox.com/v1/usernames/users",
+                              json={"usernames": [username], "excludeBannedUsers": False}) as r:
+                data = await r.json()
+            d = (data.get("data") or [None])[0]
+            if not d:
+                return None
+            info = {"id": d["id"], "name": d["name"], "display": d.get("displayName"), "avatar": None}
+            try:
+                async with s.get("https://thumbnails.roblox.com/v1/users/avatar-headshot",
+                                 params={"userIds": str(d["id"]), "size": "150x150", "format": "Png"}) as r:
+                    t = await r.json()
+                info["avatar"] = (t.get("data") or [{}])[0].get("imageUrl")
+            except Exception:
+                pass
+            return info
+    except Exception as ex:
+        print(f"roblox: lookup failed for {username} ({type(ex).__name__})", flush=True)
+        return None
+
+
+def bounty_embed(c, rb=None):
+    e = embed(BOUNTY_TITLE, f"A bounty has been placed on **{c['name']}**. Bring proof of the kill to a member of "
+              "the Quorum to claim it.", "Bounties", RED)
+    e.add_field(name="Roblox", value=(f"[{rb['name']}](https://www.roblox.com/users/{rb['id']}/profile)"
+                                      if rb else c.get("roblox") or c["name"]), inline=True)
+    if c.get("discord_id"):
+        e.add_field(name="Discord", value=f"<@{c['discord_id']}>", inline=True)
+    e.add_field(name="Reward", value=c.get("reward") or "—", inline=False)
+    if c.get("details"):
+        e.add_field(name="Details", value=c["details"][:1024], inline=False)
+    e.add_field(name="Placed by", value=f"<@{c['by']}>", inline=True)
+    if rb and rb.get("avatar"):
+        e.set_thumbnail(url=rb["avatar"])
+    return e
+
+
+async def delete_poster(guild, c):
+    if not c.get("poster"):
+        return
+    ch = chan(guild, "enemies")
+    try:
+        await ch.get_partial_message(int(c["poster"])).delete()
+    except (discord.HTTPException, AttributeError):
+        pass
+
+
+@bot.tree.command(name="bounty", description="Put a bounty on a player (adds them to the enemies list)")
+@app_commands.describe(roblox_username="Their Roblox username", reward="The reward (anything)",
+                       discord_user="Their Discord account, if they're in this server",
+                       details="Why (optional)")
+@rank_at_least("Trustee")
+async def bounty(inter: discord.Interaction, roblox_username: str, reward: str, discord_user: discord.User = None,
+                 details: str = ""):
+    await inter.response.defer(ephemeral=True)
+    await state_ready()
+    g, name = inter.guild, roblox_username.strip()[:60]
+    rb = await roblox_lookup(name)
+    if rb:
+        name = rb["name"]
+    now = int(time.time())
+    c = find_contract(name, kind="enemies")
+    created = c is None
+    if created:
+        c = {"id": new_contract_id(), "type": "enemy", "name": name, "details": details[:1000], "contract": "",
+             "links": "", "reps": "", "by": inter.user.id, "t": now}
+        STATE["contracts"][c["id"]] = c
+    elif details:
+        c["details"] = details[:1000]
+    c.update({"reward": reward[:500], "roblox": name, "individual": True, "mt": now, "by": c.get("by") or inter.user.id})
+    if discord_user is not None:
+        c["discord_id"] = discord_user.id
+    save_state()
+    ch = chan(g, "enemies")
+    await delete_poster(g, c)  # one poster per target: a new reward replaces the old poster
+    try:
+        msg = await ch.send(embed=bounty_embed(c, rb), allowed_mentions=NO_PINGS)
+        c["poster"] = msg.id
+        save_state()
+    except discord.HTTPException as ex:
+        print(f"bounty: couldn't post ({ex})", flush=True)
+    src = await log(g, f"Bounty {'placed' if created else 'updated'} • {name}", f"By {inter.user.mention}", RED,
+                    contract_fields(c))
+    if created and src:
+        c["log"] = src.id
+        save_state()
+    audit(inter.user.id, "bounty", discord_user.id if discord_user else None, f"{name}: {reward}")
+    await render_board(g, "enemies")
+    await inter.followup.send(f"Bounty {'placed on' if created else 'updated for'} **{name}** in {ch.mention}."
+                              + ("" if rb else " (I couldn't find that name on Roblox, so check the spelling.)"),
+                              ephemeral=True, allowed_mentions=NO_PINGS)
+
+
+async def migrate_boards(guild):
+    """One time: turn the v1.2 entry buttons (and their void-century logs) into contracts, then redraw both panels."""
+    if STATE["meta"].get("contracts_v") == 1:
+        return
+    logs = chan(guild, "logs")
+    for kind, ctype in (("allies", "ally"), ("enemies", "enemy")):
+        ch = chan(guild, kind)
+        panel = await find_panel(ch, LISTS[kind][0]) if ch else None
+        if panel is None:
+            print(f"migrate: {kind} panel not found; will try again on the next start", flush=True)
+            return
+        for row in panel.components:
+            for comp in getattr(row, "children", []):
+                m = re.fullmatch(r"mushin:entry:\w+:(\d+)", getattr(comp, "custom_id", None) or "")
+                if not m or find_contract(comp.label, kind=kind):
+                    continue
+                log_id = int(m[1])
+                c = {"id": new_contract_id(), "type": ctype, "name": (comp.label or "Entry")[:100], "details": "",
+                     "contract": "", "links": "", "reps": "", "log": log_id,
+                     "t": int(discord.utils.snowflake_time(log_id).timestamp())}
+                try:
+                    src = await logs.fetch_message(log_id)
+                    data = src.embeds[0]
+                    for f in data.fields:
+                        v = "" if f.value in ("—", "-") else f.value
+                        key = {"Details": "details", "Representatives": "reps", "Bounty": "reward"}.get(f.name)
+                        if key:
+                            c[key] = v[:1000]
+                    by = re.search(r"<@!?(\d+)>", data.description or "")
+                    if by:
+                        c["by"] = int(by[1])
+                except (discord.HTTPException, IndexError, AttributeError) as ex:
+                    print(f"migrate: log {log_id} unreadable ({ex}); kept the name only", flush=True)
+                c["mt"] = c["t"]
+                STATE["contracts"][c["id"]] = c
+    STATE["meta"]["contracts_v"] = 1
+    save_state()
+    for kind in ("allies", "enemies"):
+        await render_board(guild, kind)
+    print(f"migrate: {len(STATE['contracts'])} contract(s) on the board", flush=True)
+    qlog(log_embed("Contract board ready", f"Moved {len(STATE['contracts'])} existing entr"
+                   f"{'y' if len(STATE['contracts']) == 1 else 'ies'} to the v1.3 contract board. "
+                   "The original log messages are untouched.", GREY))
+
+
+# ───────────────────────── missions 命 (was /order) ─────────────────────────
 ORDER_TITLE = "Mushin's Order • 命"
+MISSION_TITLE = "Mushin's Mission • 命"
 
 
 class OrderView(discord.ui.View):
@@ -635,7 +1116,7 @@ class OrderView(discord.ui.View):
         field = next((f for f in e.fields if f.name.startswith("Acknowledged")), None)
         current = [] if (field is None or field.value == "—") else field.value.split(", ")
         if inter.user.mention in current:
-            return await inter.response.send_message("You already acknowledged this order.", ephemeral=True)
+            return await inter.response.send_message("You already acknowledged this.", ephemeral=True)
         current.append(inter.user.mention)
         e.clear_fields()
         e.add_field(name=f"Acknowledged ({len(current)})", value=", ".join(current)[:1024], inline=False)
@@ -644,19 +1125,24 @@ class OrderView(discord.ui.View):
         await inter.response.edit_message(embed=e)
 
 
-@bot.tree.command(name="order", description="Issue an order to guild members")
-@app_commands.describe(request="What you're requesting from Mushin (what, where, when)")
-@rank_at_least("Executive")
-async def order(inter: discord.Interaction, request: str):
-    c = chan(inter.guild, "orders")
-    e = embed(ORDER_TITLE, f"{inter.user.mention} has requested **{request}** from Mushin!", "Orders")
+def mission_embed(user, text):
+    e = embed(MISSION_TITLE, f"{user.mention} has assigned Mushin a mission!\n\n**{text}**", "Missions")
     e.set_thumbnail(url=f"attachment://{ORDERS_ICON}")
     e.add_field(name="Acknowledged (0)", value="—", inline=False)
+    return e
+
+
+@bot.tree.command(name="mission", description="Assign a mission for Mushin to complete")
+@app_commands.describe(mission="What Mushin needs to do (what, where, when)")
+@rank_at_least("Trustee")
+async def mission(inter: discord.Interaction, mission: str):
+    c = chan(inter.guild, "orders")
     f = discord.File(os.path.join(HERE, ORDERS_ICON), filename=ORDERS_ICON)
-    await c.send(content="@here", embed=e, file=f, view=OrderView(),
+    await c.send(content="@here", embed=mission_embed(inter.user, mission), file=f, view=OrderView(),
                  allowed_mentions=discord.AllowedMentions(everyone=True, users=False, roles=False))
-    await inter.response.send_message(f"Order posted in {c.mention}.", ephemeral=True)
-    await log(inter.guild, "Order issued", f"{inter.user.mention}: {request}")
+    await inter.response.send_message(f"Mission posted in {c.mention}.", ephemeral=True)
+    audit(inter.user.id, "mission", None, mission)
+    await log(inter.guild, "Mission assigned", f"{inter.user.mention}: {mission}")
 
 
 # ───────────────────────── moderation ─────────────────────────
@@ -717,6 +1203,7 @@ async def purge(inter: discord.Interaction, amount: app_commands.Range[int, 1, 1
     except discord.HTTPException as ex:
         return await inter.followup.send(f"Couldn't delete messages: {ex.text or ex}", ephemeral=True)
     await inter.followup.send(f"Deleted {len(deleted)} message(s).", ephemeral=True)
+    audit(inter.user.id, "purge", user.id if user else None, f"{len(deleted)} in #{ch.name}")
     await log(inter.guild, "Purge", f"**By**: {inter.user.mention}\n**Channel**: {ch.mention}\n"
               f"**Deleted**: {len(deleted)}" + (f"\n**From**: {user.mention}" if user else ""), AMBER)
 
@@ -734,6 +1221,7 @@ async def warn(inter: discord.Interaction, member: discord.Member, reason: str):
     ws.append({"r": reason[:500], "by": inter.user.id, "t": int(time.time())})
     n = len(ws)
     save_state()
+    audit(inter.user.id, "warn", member.id, reason)
     dmed = await dm_embed(member, mod_notice("Mushin's Warning • 警",
                                              f"You were warned in Mushin.\n\n• **Reason**: {reason}\n\n"
                                              f"• **Warnings**: {n}"))
@@ -783,6 +1271,7 @@ async def unwarn(inter: discord.Interaction, member: discord.Member):
     n = len(STATE["mwarns"].pop(str(member.id), []))
     s = len(STATE["warns"].pop(str(member.id), []))
     save_state()
+    audit(inter.user.id, "unwarn", member.id, f"{n} warning(s), {s} strike(s)")
     await inter.response.send_message(f"Cleared {n} warning(s) and {s} AutoMod strike(s) for {member.mention}.",
                                       ephemeral=True, allowed_mentions=NO_PINGS)
     await log(inter.guild, "Warnings cleared", f"**Member**: {member.mention}\n**By**: {inter.user.mention}\n"
@@ -809,6 +1298,7 @@ async def timeout_cmd(inter: discord.Interaction, member: discord.Member, durati
         return await inter.response.send_message(f"Timeout failed: {ex.text or ex}", ephemeral=True)
     await inter.response.send_message(f"Timed out {member.mention} for {fmt_delta(d)}.", ephemeral=True,
                                       allowed_mentions=NO_PINGS)
+    audit(inter.user.id, "timeout", member.id, f"{fmt_delta(d)}: {reason}")
     await dm_embed(member, mod_notice("Mushin's Timeout • 警", f"You were timed out in Mushin for {fmt_delta(d)}."
                                       f"\n\n• **Reason**: {reason}"))
     await log(inter.guild, "Timeout", f"**Member**: {member.mention} ({member})\n**By**: {inter.user.mention}\n"
@@ -831,6 +1321,7 @@ async def untimeout(inter: discord.Interaction, member: discord.Member):
         return await inter.response.send_message(f"Couldn't remove the timeout: {ex.text or ex}", ephemeral=True)
     await inter.response.send_message(f"Removed the timeout for {member.mention}.", ephemeral=True,
                                       allowed_mentions=NO_PINGS)
+    audit(inter.user.id, "untimeout", member.id)
     await log(inter.guild, "Timeout removed", f"**Member**: {member.mention}\n**By**: {inter.user.mention}")
 
 
@@ -848,6 +1339,7 @@ async def kick(inter: discord.Interaction, member: discord.Member, reason: str):
     except discord.HTTPException as ex:
         return await inter.followup.send(f"Kick failed: {ex.text or ex}", ephemeral=True)
     await inter.followup.send(f"Kicked {member}.", ephemeral=True)
+    audit(inter.user.id, "kick", member.id, reason)
     await log(inter.guild, "Kick", f"**Member**: {member} ({member.id})\n**By**: {inter.user.mention}\n"
               f"**Reason**: {reason}", RED)
 
@@ -867,6 +1359,7 @@ async def ban(inter: discord.Interaction, member: discord.Member, reason: str,
     except discord.HTTPException as ex:
         return await inter.followup.send(f"Ban failed: {ex.text or ex}", ephemeral=True)
     await inter.followup.send(f"Banned {member}.", ephemeral=True)
+    audit(inter.user.id, "ban", member.id, reason)
     await log(inter.guild, "Ban", f"**Member**: {member} ({member.id})\n**By**: {inter.user.mention}\n"
               f"**Reason**: {reason}\n**Messages deleted**: last {delete_days} day(s)", RED)
 
@@ -889,6 +1382,7 @@ async def unban(inter: discord.Interaction, user_id: str):
     except discord.HTTPException as ex:
         return await inter.response.send_message(f"Unban failed: {ex.text or ex}", ephemeral=True)
     await inter.response.send_message(f"Unbanned {entry.user}.", ephemeral=True)
+    audit(inter.user.id, "unban", uid)
     await log(inter.guild, "Unban", f"**User**: {entry.user} ({uid})\n**By**: {inter.user.mention}")
 
 
@@ -906,6 +1400,7 @@ async def slowmode(inter: discord.Interaction, seconds: app_commands.Range[int, 
         return await inter.response.send_message(f"Couldn't set slowmode: {ex.text or ex}", ephemeral=True)
     await inter.response.send_message(f"Slowmode in {ch.mention} is {'off' if not seconds else f'{seconds}s'}.",
                                       ephemeral=True)
+    audit(inter.user.id, "slowmode", None, f"#{ch.name}: {seconds}s")
     await log(inter.guild, "Slowmode", f"**Channel**: {ch.mention}\n**By**: {inter.user.mention}\n"
               f"**Delay**: {seconds}s")
 
@@ -1011,6 +1506,7 @@ async def set_lock(inter, channel, lock):
         return await inter.followup.send(f"Couldn't change the channel: {ex.text or ex}", ephemeral=True)
     save_state()
     word = "locked" if lock else "unlocked"
+    audit(inter.user.id, "lock" if lock else "unlock", None, f"#{ch.name}")
     try:
         await ch.send(embed=embed("Mushin's Lockdown • 封", f"• This channel has been **{word}** by staff.",
                                   "Moderation", RED if lock else C.BLUE), allowed_mentions=NO_PINGS)
@@ -1092,6 +1588,7 @@ async def sticky_set(inter: discord.Interaction, message: str):
     STATE["stickies"][str(ch.id)] = message.replace("\\n", "\n")[:4000]
     save_state()
     await inter.response.send_message(f"Sticky set in {ch.mention}.", ephemeral=True)
+    audit(inter.user.id, "sticky set", None, f"#{ch.name}")
     schedule_sticky(ch, 0)
     await log(inter.guild, "Sticky set", f"**Channel**: {ch.mention}\n**By**: {inter.user.mention}",
               fields=[("Message", message)])
@@ -1116,10 +1613,755 @@ async def sticky_remove(inter: discord.Interaction):
         except discord.HTTPException:
             pass
     await inter.response.send_message(f"Sticky removed from {ch.mention}.", ephemeral=True)
+    audit(inter.user.id, "sticky remove", None, f"#{ch.name}")
     await log(inter.guild, "Sticky removed", f"**Channel**: {ch.mention}\n**By**: {inter.user.mention}")
 
 
 bot.tree.add_command(sticky)
+
+
+# ───────────────────────── v1.3: ranks 位 & Authority categories 権 ─────────────────────────
+RANK_LAST = {}       # ranker id -> last /rank time
+SUPPORT_LAST = {}    # caller id -> last /support time
+CAT_TASKS = {}       # member id -> pending category sync
+CAT_REASON = "Rank category"
+
+
+async def roblox_set_category(member, cat_key):
+    """Move the member to their category's rank in the Mushin Roblox group. Off until the group exists."""
+    if not ROBLOX_GROUP_ID:
+        return None
+    link = STATE["roblox"].get(str(member.id))
+    if not link:
+        return "Their Roblox account isn't linked yet, so the group rank wasn't changed."
+    # The group holder's login isn't configured on the host yet; ranking stays manual until it is.
+    return "Roblox group sync isn't configured on the host yet."
+
+
+async def roblox_accept_join(member):
+    """Accept the member's pending join request in the Mushin Roblox group. Off until the group exists."""
+    if not ROBLOX_GROUP_ID:
+        return None
+    return None
+
+
+async def sync_category(member, add_only=False):
+    """Give the member the Authority category for their rank; drop categories that no longer fit."""
+    g = member.guild
+    rank = top_rank(member)
+    key = category_for_rank(g, rank)
+    want = category_role(g, key) if key else None
+    have = [r for r in member.roles if r.id in CATEGORY_IDS]
+    add = [want] if want is not None and want not in member.roles else []
+    remove = [] if add_only else [r for r in have if r != want]
+    try:
+        if remove:
+            await member.remove_roles(*remove, reason=CAT_REASON)
+        if add:
+            await member.add_roles(*add, reason=CAT_REASON)
+    except discord.HTTPException as ex:
+        print(f"category: couldn't update {member.id} ({ex})", flush=True)
+        return False
+    return bool(add or remove)
+
+
+def schedule_category_sync(guild, member_id, delay=3):
+    """Debounced: staff often swap ranks in two steps; sync once the member's roles settle."""
+    t = CAT_TASKS.get(member_id)
+    if t and not t.done():
+        t.cancel()
+
+    async def run():
+        try:
+            await asyncio.sleep(delay)
+            m = guild.get_member(member_id)
+            if m is not None:
+                await sync_category(m)
+        except asyncio.CancelledError:
+            pass
+    CAT_TASKS[member_id] = asyncio.get_running_loop().create_task(run())
+
+
+@bot.event
+async def on_member_update(before: discord.Member, after: discord.Member):
+    if after.guild.id != GUILD_ID or after.bot or before.roles == after.roles:
+        return
+    changed = set(before.roles) ^ set(after.roles)
+    if any(is_rank(after.guild, r) or r.id in CATEGORY_IDS for r in changed):
+        schedule_category_sync(after.guild, after.id)
+
+
+async def backfill_categories(guild):
+    """Startup: every ranked member gets their category (adds only, nothing is taken away)."""
+    n = 0
+    for m in guild.members:
+        if not m.bot and top_rank(m) is not None and await sync_category(m, add_only=True):
+            n += 1
+    if n:
+        print(f"category: gave {n} member(s) their Authority category", flush=True)
+
+
+@bot.tree.command(name="rank", description="Set a member's Mushin rank and its Authority category")
+@app_commands.describe(member="Who", rank="Their new rank")
+@app_commands.choices(rank=[app_commands.Choice(name=n, value=n) for n in RANK_IDS])
+@rank_at_least("Executive")
+async def rank_cmd(inter: discord.Interaction, member: discord.Member, rank: app_commands.Choice[str]):
+    g, u = inter.guild, inter.user
+    if member.bot:
+        return await inter.response.send_message("Bots don't hold ranks.", ephemeral=True)
+    err = hierarchy_error(inter, member)
+    if err:
+        return await inter.response.send_message(err, ephemeral=True, allowed_mentions=NO_PINGS)
+    new = rank_role(g, rank.value)
+    if new is None:
+        return await inter.response.send_message(f"I couldn't find the {rank.value} role.", ephemeral=True)
+    if u.id != g.owner_id and new >= u.top_role:
+        return await inter.response.send_message("You can only give ranks below your own.", ephemeral=True)
+    if new >= g.me.top_role:
+        return await inter.response.send_message("That rank is above my role, so I can't give it.", ephemeral=True)
+    wait = RANK_COOLDOWN - (time.time() - RANK_LAST.get(u.id, 0))
+    if wait > 0:
+        return await inter.response.send_message(f"Slow down: you can rank again in {int(wait) + 1}s.",
+                                                 ephemeral=True)
+    old = top_rank(member)
+    key = category_for_rank(g, new)
+    cat = category_role(g, key) if key else None
+    trav = role(g, "Traveler")
+    roles = [r for r in member.roles if not r.is_default() and not is_rank(g, r) and r.id not in CATEGORY_IDS
+             and r != trav]
+    roles += [r for r in (new, cat) if r is not None]
+    if old == new and (cat is None or cat in member.roles):
+        return await inter.response.send_message(f"{member.mention} is already {new.mention}.", ephemeral=True,
+                                                 allowed_mentions=NO_PINGS)
+    await inter.response.defer(ephemeral=True)
+    try:
+        await member.edit(roles=roles, reason=f"/rank by {u}: {new.name}")
+    except discord.HTTPException as ex:
+        return await inter.followup.send(f"Couldn't change their rank: {ex.text or ex}", ephemeral=True)
+    RANK_LAST[u.id] = time.time()
+    note = await roblox_set_category(member, key)
+    await inter.followup.send(f"{member.mention} is now {new.mention}" + (f" ({cat.mention})" if cat else "") + "."
+                              + (f"\n{note}" if note else ""), ephemeral=True, allowed_mentions=NO_PINGS)
+    audit(u.id, "rank", member.id, f"{old.name if old else 'none'} → {new.name}")
+    qlog(log_embed("Rank changed • 位", None, C.BLUE,
+                   [("Member", f"{member.mention} ({member})"), ("From", old.mention if old else "no rank"),
+                    ("To", new.mention), ("Authority", cat.mention if cat else "—"), ("By", u.mention)]))
+
+
+# ───────────────────────── /role 授 ─────────────────────────
+@bot.tree.command(name="role", description="Give a member a server role, with a reason")
+@app_commands.rename(target_role="role")
+@app_commands.describe(member="Who", target_role="The role to give", reason="Why (kept in the logs)")
+@rank_at_least("Executive")
+async def role_cmd(inter: discord.Interaction, member: discord.Member, target_role: discord.Role, reason: str):
+    g, u = inter.guild, inter.user
+    owner = u.id == g.owner_id
+    r = target_role
+    msg = None
+    if member.bot:
+        msg = "Bots' roles can't be changed with /role."
+    elif r.is_default() or r.managed or r.name.startswith("━"):
+        msg = "That role can't be given."
+    elif r.id in PROTECTED_ROLE_IDS or r.permissions.administrator:
+        msg = "Administrator roles can't be given with /role."
+    elif not owner and any(getattr(r.permissions, p, False) for p in DANGER_PERMS):
+        msg = "That role has moderator permissions; only the server owner can give it."
+    elif is_rank(g, r) or r.id in CATEGORY_IDS:
+        msg = "Ranks and their categories go through **/rank**."
+    elif not owner and r >= u.top_role:
+        msg = "You can only give roles below your own top role."
+    elif r >= g.me.top_role:
+        msg = "That role is above mine, so I can't give it."
+    elif not owner and member.id == u.id:
+        msg = "You can't give roles to yourself."
+    elif r in member.roles:
+        msg = f"{member.mention} already has {r.mention}."
+    if msg:
+        return await inter.response.send_message(msg, ephemeral=True, allowed_mentions=NO_PINGS)
+    try:
+        await member.add_roles(r, reason=f"/role by {u}: {reason}"[:500])
+    except discord.HTTPException as ex:
+        return await inter.response.send_message(f"Couldn't give the role: {ex.text or ex}", ephemeral=True)
+    await inter.response.send_message(f"Gave {r.mention} to {member.mention}.", ephemeral=True,
+                                      allowed_mentions=NO_PINGS)
+    audit(u.id, "role", member.id, f"{r.name}: {reason}")
+    qlog(log_embed("Role given • 授", None, C.BLUE, [("Member", f"{member.mention} ({member})"), ("Role", r.mention),
+                                                     ("By", u.mention), ("Reason", reason)]))
+
+
+# ───────────────────────── /support 救 ─────────────────────────
+SUPPORT_TITLES = {"sos": "Mushin's SOS • 救", "asos": "Allied SOS • 救"}
+
+
+def caller_id(e):
+    f = next((f for f in e.fields if f.name == "Caller"), None)
+    m = re.search(r"<@!?(\d+)>", f.value if f else "")
+    return int(m[1]) if m else None
+
+
+def support_embed(kind, member, details, server, roblox, alliance=None):
+    e = embed(SUPPORT_TITLES[kind], f"{member.mention} needs support!\n\n**{details}**",
+              "Support", RED if kind == "sos" else C.GREEN)
+    e.add_field(name="Caller", value=f"{member.mention} • {member.display_name}"[:1024], inline=True)
+    e.add_field(name="Roblox", value=roblox or "Not given", inline=True)
+    e.add_field(name="Server", value=server or "Not given", inline=True)
+    if alliance:
+        e.add_field(name="Alliance", value=alliance, inline=False)
+    e.add_field(name="Acknowledged (0)", value="—", inline=False)
+    return e
+
+
+class SupportView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Acknowledge", style=discord.ButtonStyle.primary, custom_id="mushin:sos_ack")
+    async def ack(self, inter, button):
+        e = inter.message.embeds[0]
+        idx = next((i for i, f in enumerate(e.fields) if f.name.startswith("Acknowledged")), None)
+        current = [] if idx is None or e.fields[idx].value == "—" else e.fields[idx].value.split(", ")
+        if inter.user.mention in current:
+            return await inter.response.send_message("You're already on the way list.", ephemeral=True)
+        current.append(inter.user.mention)
+        val = ", ".join(current)[:1024]
+        if idx is None:
+            e.add_field(name=f"Acknowledged ({len(current)})", value=val, inline=False)
+        else:
+            e.set_field_at(idx, name=f"Acknowledged ({len(current)})", value=val, inline=False)
+        await inter.response.edit_message(embed=e)
+
+    @discord.ui.button(label="Resolved", style=discord.ButtonStyle.secondary, custom_id="mushin:sos_done")
+    async def done(self, inter, button):
+        e = inter.message.embeds[0]
+        tr = role(inter.guild, "Trustee")
+        u = inter.user
+        allowed = (u.id == caller_id(e) or u.id == inter.guild.owner_id or u.guild_permissions.administrator
+                   or (tr is not None and u.top_role >= tr))
+        if not allowed:
+            return await inter.response.send_message("Only the caller or Trustee+ can close this.", ephemeral=True)
+        e.title = (e.title or "") + " • Resolved"
+        e.color = GREY
+        e.add_field(name="Resolved by", value=u.mention, inline=False)
+        await inter.response.edit_message(embed=e, view=None)
+
+
+def alliance_of(member_id):
+    names = [c["name"] for c in STATE["contracts"].values() if c.get("type") == "ally"
+             and member_id in {int(x) for x in re.findall(r"<@!?(\d+)>", c.get("reps") or "")}]
+    return ", ".join(names) or None
+
+
+@bot.tree.command(name="support", description="Call for backup: sos for guild members, asos for allied representatives")
+@app_commands.rename(kind="type", roblox_username="roblox_username")
+@app_commands.describe(kind="sos (Mushin members) or asos (allied representatives)",
+                       details="What's happening and what you need",
+                       server="Your Rell Seas server (name, code or link) so people can find you",
+                       roblox_username="Your Roblox username (so people can find you in game)")
+@app_commands.choices(kind=[app_commands.Choice(name="sos", value="sos"),
+                            app_commands.Choice(name="asos", value="asos")])
+async def support(inter: discord.Interaction, kind: app_commands.Choice[str], details: str, server: str = "",
+                  roblox_username: str = ""):
+    g, u = inter.guild, inter.user
+    boss = u.id == g.owner_id or u.guild_permissions.administrator
+    rep = g.get_role(ALLY_REP_ROLE_ID) or role(g, ALLY_REP_ROLE)
+    if kind.value == "sos" and not (boss or top_rank(u) is not None):
+        return await inter.response.send_message("**sos** is for Mushin members. Allied representatives use **asos**.",
+                                                 ephemeral=True)
+    if kind.value == "asos" and not (boss or (rep is not None and rep in u.roles)):
+        return await inter.response.send_message("**asos** is for allied representatives. Mushin members use **sos**.",
+                                                 ephemeral=True)
+    wait = SUPPORT_COOLDOWN - (time.time() - SUPPORT_LAST.get(u.id, 0))
+    if wait > 0:
+        return await inter.response.send_message(f"You just called for support. Try again in {int(wait) + 1}s.",
+                                                 ephemeral=True)
+    ch = chan(g, "support" if kind.value == "sos" else "reps")
+    if ch is None:
+        return await inter.response.send_message("The support channel is missing. Contact an Executive.",
+                                                 ephemeral=True)
+    linked = STATE["roblox"].get(str(u.id), {}).get("name")
+    e = support_embed(kind.value, u, details[:1500], server[:200], roblox_username[:60] or linked,
+                      alliance_of(u.id) if kind.value == "asos" else None)
+    await inter.response.defer(ephemeral=True)
+    try:
+        await ch.send(embed=e, view=SupportView(), allowed_mentions=NO_PINGS)
+    except discord.HTTPException as ex:
+        return await inter.followup.send(f"Couldn't post your call: {ex.text or ex}", ephemeral=True)
+    SUPPORT_LAST[u.id] = time.time()
+    await inter.followup.send(f"Support call posted in {ch.mention}.", ephemeral=True)
+    qlog(log_embed(f"Support call • {kind.value}", None, AMBER,
+                   [("Caller", f"{u.mention} ({u})"), ("Channel", ch.mention), ("Details", details)]))
+
+
+# ───────────────────────── /info 録 ─────────────────────────
+INFO_SECTIONS = (  # (field name, ROLE_CATS key)
+    ("Faction", "faction"), ("Occupations", "jobs"), ("Fighting Style", "style"), ("Weapon Class", "weapon"),
+    ("Player Type", "type"), ("Platform", "platform"), ("Region", "region"))
+
+
+def info_embed(guild, m):
+    rank = top_rank(m)
+    key = category_for_rank(guild, rank)
+    cat = category_role(guild, key) if key else None
+    trav = role(guild, "Traveler")
+    color = rank.color.value if rank and rank.color.value else C.BLUE
+    e = embed(m.display_name[:256], None, "Records", color, author="Mushin's Records • 録")
+    e.set_thumbnail(url=m.display_avatar.url)
+    e.add_field(name="Rank", value=rank.mention if rank else (trav.mention if trav and trav in m.roles
+                                                              else "Not in Mushin"), inline=True)
+    e.add_field(name="Authority", value=cat.mention if cat else "—", inline=True)
+    link = STATE["roblox"].get(str(m.id))
+    e.add_field(name="Roblox Username", value=link["name"] if link else "Not linked yet", inline=True)
+    if not ROBLOX_GROUP_ID:
+        group = "Not set up yet"
+    elif link:
+        group = f"{CATEGORIES[key][3]}" if key else "Member"
+    else:
+        group = "Not linked yet"
+    e.add_field(name="Mushin Roblox Group", value=group, inline=True)
+    ally = alliance_of(m.id)
+    if ally:
+        e.add_field(name="Allied With", value=ally, inline=True)
+    have = set(m.roles)
+    for label, div in (("Staff", STAFF_DIVIDER), ("Honors", HONORS_DIVIDER), ("Mastery", MASTERY_DIVIDER),
+                       ("Titles", SPECIAL_DIVIDER), ("Custom Roles", CUSTOM_DIVIDER)):
+        rs = [r for r in divider_section(guild, div) if r in have]
+        if rs:
+            e.add_field(name=label, value=" ".join(r.mention for r in rs)[:1024], inline=False)
+    for label, k in INFO_SECTIONS:
+        if k not in C.ROLE_CATS:
+            continue
+        rs = [r for r in category_roles(guild, k) if r in have]
+        if rs:
+            e.add_field(name=label, value=" ".join(r.mention for r in rs)[:1024], inline=True)
+    return e
+
+
+@bot.tree.command(name="info", description="Show a member's Mushin card")
+@app_commands.describe(member="Who (defaults to you)")
+@rank_at_least("Traveler")
+async def info_cmd(inter: discord.Interaction, member: discord.Member = None):
+    m = member or inter.user
+    await inter.response.send_message(embed=info_embed(inter.guild, m), ephemeral=True, allowed_mentions=NO_PINGS)
+
+
+# ───────────────────────── /audit 査 ─────────────────────────
+def audit_embed(guild, member, discord_entries=()):
+    uid = member.id
+    received = STATE["mwarns"].get(str(uid), [])
+    given = [(int(t), w) for t, ws in STATE["mwarns"].items() for w in ws if w.get("by") == uid]
+    now = time.time()
+    strikes = [t for t in STATE["warns"].get(str(uid), []) if now - t < 86400]
+    actions = [a for a in STATE["audit"] if a.get("u") == uid]
+    e = embed(f"Audit • {member.display_name}"[:256], None, "Moderation", AMBER, author="Mushin's Audit • 査")
+    lines = [f"• {w['r'][:80]} • by <@{w['by']}> • <t:{w['t']}:R>" for w in received[-5:]]
+    e.add_field(name=f"Warnings received ({len(received)})", value="\n".join(lines) or "None", inline=False)
+    lines = [f"• <@{t}>: {w['r'][:70]} • <t:{w['t']}:R>" for t, w in sorted(given, key=lambda x: x[1]["t"])[-5:]]
+    e.add_field(name=f"Warnings given ({len(given)})", value="\n".join(lines) or "None", inline=False)
+    e.add_field(name="AutoMod strikes (24h)", value=str(len(strikes)), inline=False)
+    counts = defaultdict(int)
+    for a in actions:
+        counts[a["a"]] += 1
+    head = ", ".join(f"{k} ×{v}" for k, v in sorted(counts.items(), key=lambda x: -x[1]))
+    lines = [f"• **{a['a']}**" + (f" <@{a['t']}>" if a.get("t") else "") + (f" • {a['d'][:60]}" if a.get("d") else "")
+             + f" • <t:{a['ts']}:R>" for a in actions[-8:]]
+    e.add_field(name=f"Through Transponder Snail ({len(actions)})",
+                value=(((head + "\n") if head else "") + ("\n".join(lines) or "None"))[:1024] if actions else "None",
+                inline=False)
+    dcounts = defaultdict(int)
+    for name, _, _ in discord_entries:
+        dcounts[name] += 1
+    dl = [f"• **{n}** {tgt} • <t:{ts}:R>" for n, tgt, ts in list(discord_entries)[:6]]
+    e.add_field(name=f"Directly in Discord ({len(discord_entries)})",
+                value=(", ".join(f"{k} ×{v}" for k, v in sorted(dcounts.items(), key=lambda x: -x[1])) + "\n"
+                       + "\n".join(dl))[:1024] if discord_entries else "None", inline=False)
+    return e
+
+
+@bot.tree.command(name="audit", description="A member's moderation and admin actions, and warnings given and received")
+@app_commands.describe(member="Who")
+@rank_at_least("Trustee")
+async def audit_cmd(inter: discord.Interaction, member: discord.Member):
+    await inter.response.defer(ephemeral=True)
+    await state_ready()
+    entries = []
+    try:
+        async for en in inter.guild.audit_logs(limit=100, user=member):
+            name = en.action.name.replace("_", " ") if isinstance(en.action, AL) else str(en.action)
+            tgt = _mention(en.target) if en.target is not None and not isinstance(en.target, discord.Guild) else ""
+            entries.append((name, tgt[:60], int(en.created_at.timestamp())))
+    except (discord.HTTPException, AttributeError) as ex:
+        print(f"audit: couldn't read the audit log ({ex})", flush=True)
+    await inter.followup.send(embed=audit_embed(inter.guild, member, entries), ephemeral=True,
+                              allowed_mentions=NO_PINGS)
+
+
+# ───────────────────────── /event 祭 & /giveaway 賞 ─────────────────────────
+EVENT_TITLE = "Mushin's Event • 祭"
+GIVEAWAY_TITLE = "Mushin's Giveaway • 賞"
+EVENT_TYPES = ["Game Night", "Movie Night", "Training", "Raid", "Boss Hunt", "Tournament", "PvP Session", "Meetup",
+               "Other"]
+TZ_CHOICES = {"Central (CT)": "America/Chicago", "Eastern (ET)": "America/New_York", "Mountain (MT)": "America/Denver",
+              "Pacific (PT)": "America/Los_Angeles", "UK (GMT/BST)": "Europe/London", "Central Europe (CET)":
+              "Europe/Paris", "UTC": "UTC"}
+EVENT_PING_ROLE = "[🔔] Events & Gamenights"
+MONTHS = {m: i for i, m in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov",
+                                      "dec"], 1)}
+
+
+def parse_when(date_text, time_text, tz_name=CENTRAL, now=None):
+    """'Dec 14' / '12/14' / '2026-12-14' / 'today' / 'tomorrow' / 'saturday' + '8 PM' / '20:30' -> unix time or None."""
+    from zoneinfo import ZoneInfo
+    try:
+        tz = ZoneInfo(tz_name)
+    except Exception:
+        tz = ZoneInfo(CENTRAL)
+    now = now or dt.datetime.now(tz)
+    d = (date_text or "").strip().lower().replace(",", " ")
+    t = (time_text or "").strip().lower().replace(".", "")
+    day = None
+    days = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+    if d in ("", "today", "tonight"):
+        day = now.date()
+    elif d == "tomorrow":
+        day = now.date() + dt.timedelta(days=1)
+    elif d[:3] in [x[:3] for x in days] and not re.search(r"\d", d):
+        want = [x[:3] for x in days].index(d[:3])
+        day = now.date() + dt.timedelta(days=(want - now.weekday()) % 7)
+    else:
+        m = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", d)
+        if m:
+            y, mo, da = int(m[1]), int(m[2]), int(m[3])
+        else:
+            m = re.fullmatch(r"(\d{1,2})[/-](\d{1,2})(?:[/-](\d{2,4}))?", d)
+            if m:
+                mo, da, y = int(m[1]), int(m[2]), (int(m[3]) if m[3] else None)
+            else:
+                m = re.fullmatch(r"([a-z]{3})[a-z]*\.?\s+(\d{1,2})(?:st|nd|rd|th)?(?:\s+(\d{4}))?", d) or \
+                    re.fullmatch(r"(\d{1,2})(?:st|nd|rd|th)?\s+([a-z]{3})[a-z]*(?:\s+(\d{4}))?", d)
+                if not m:
+                    return None
+                a, b = m[1], m[2]
+                mon, da = (a, b) if a.isalpha() else (b, a)
+                if mon not in MONTHS:
+                    return None
+                mo, da, y = MONTHS[mon], int(da), (int(m[3]) if m[3] else None)
+            if y is not None and y < 100:
+                y += 2000
+        try:
+            day = dt.date(y or now.year, mo, da)
+        except ValueError:
+            return None
+        if y is None and day < now.date():
+            day = dt.date(now.year + 1, mo, da)
+    m = re.fullmatch(r"(\d{1,2})(?::(\d{2}))?\s*(am|pm|a|p)?", t.replace(" ", "") if t else "")
+    if t in ("noon",):
+        hh, mm = 12, 0
+    elif t in ("midnight",):
+        hh, mm = 0, 0
+    elif m:
+        hh, mm = int(m[1]), int(m[2] or 0)
+        ap = (m[3] or "")[:1]
+        if ap == "p" and hh < 12:
+            hh += 12
+        if ap == "a" and hh == 12:
+            hh = 0
+        if hh > 23 or mm > 59:
+            return None
+    else:
+        return None
+    return int(dt.datetime(day.year, day.month, day.day, hh, mm, tzinfo=tz).timestamp())
+
+
+def event_staff():
+    async def predicate(inter: discord.Interaction):
+        u, g = inter.user, inter.guild
+        tr, ec = role(g, "Trustee"), role(g, "[-] Events Coordinator")
+        if (u.id == g.owner_id or u.guild_permissions.administrator or (tr and u.top_role >= tr)
+                or (ec and ec in u.roles)):
+            return True
+        await inter.response.send_message("You need Trustee or higher, or Events Coordinator, for this.",
+                                          ephemeral=True)
+        return False
+    return app_commands.check(predicate)
+
+
+def event_embed(etype, host, when_ts, date_text, time_text, tz_label, details):
+    e = embed(EVENT_TITLE, f"**{etype}** hosted by {host.mention}\n\n{details}"[:4000], "Events")
+    when = f"<t:{when_ts}:F> (<t:{when_ts}:R>)" if when_ts else f"{date_text} {time_text} {tz_label}".strip()
+    e.add_field(name="When", value=when, inline=True)
+    e.add_field(name="Host", value=host.mention, inline=True)
+    e.add_field(name="Going (0)", value="—", inline=False)
+    return e
+
+
+class EventView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Going", style=discord.ButtonStyle.primary, custom_id="mushin:event_going")
+    async def going(self, inter, button):
+        e = inter.message.embeds[0]
+        idx = next((i for i, f in enumerate(e.fields) if f.name.startswith("Going")), None)
+        current = [] if idx is None or e.fields[idx].value == "—" else e.fields[idx].value.split(", ")
+        if inter.user.mention in current:
+            current.remove(inter.user.mention)  # pressing again takes you off the list
+        else:
+            current.append(inter.user.mention)
+        val = ", ".join(current)[:1024] or "—"
+        if idx is None:
+            e.add_field(name=f"Going ({len(current)})", value=val, inline=False)
+        else:
+            e.set_field_at(idx, name=f"Going ({len(current)})", value=val, inline=False)
+        await inter.response.edit_message(embed=e)
+
+
+@bot.tree.command(name="event", description="Announce a guild event in 祭・events")
+@app_commands.rename(etype="type")
+@app_commands.describe(etype="What kind of event", host="Who's hosting", time="e.g. 8 PM or 20:30",
+                       date="e.g. Dec 14, 12/14, Saturday or tomorrow", details="What's happening and where to meet",
+                       timezone="The time zone of the time you typed (default Central)",
+                       ping="Ping the Events & Gamenights role (default no)")
+@app_commands.choices(etype=[app_commands.Choice(name=t, value=t) for t in EVENT_TYPES],
+                      timezone=[app_commands.Choice(name=k, value=v) for k, v in TZ_CHOICES.items()])
+@event_staff()
+async def event_cmd(inter: discord.Interaction, etype: app_commands.Choice[str], host: discord.Member, time: str,
+                    date: str, details: str, timezone: app_commands.Choice[str] = None, ping: bool = False):
+    tzv = timezone.value if timezone else CENTRAL
+    tzl = timezone.name if timezone else "Central (CT)"
+    ts = parse_when(date, time, tzv)
+    ch = chan(inter.guild, "events")
+    e = event_embed(etype.value, host, ts, date, time, tzl, details)
+    r = role(inter.guild, EVENT_PING_ROLE) if ping else None
+    await inter.response.defer(ephemeral=True)
+    try:
+        await ch.send(content=r.mention if r else None, embed=e, view=EventView(),
+                      allowed_mentions=discord.AllowedMentions(roles=[r], users=False, everyone=False) if r
+                      else NO_PINGS)
+    except discord.HTTPException as ex:
+        return await inter.followup.send(f"Couldn't post the event: {ex.text or ex}", ephemeral=True)
+    await inter.followup.send(f"Event posted in {ch.mention}." + ("" if ts else " I couldn't read that date/time, so "
+                                                                 "it's shown as typed."), ephemeral=True)
+    audit(inter.user.id, "event", host.id, f"{etype.value} {date} {time}")
+    qlog(log_embed("Event posted", None, C.BLUE, [("Type", etype.value), ("Host", host.mention),
+                                                  ("By", inter.user.mention)]))
+
+
+def giveaway_embed(g, ended=False):
+    e = embed(GIVEAWAY_TITLE + (" • Ended" if ended else ""), f"**{g['prize']}**" +
+              (f"\n\n{g['details']}" if g.get("details") else ""), "Giveaways", GREY if ended else C.BLUE)
+    e.add_field(name="Ends" if not ended else "Ended", value=f"<t:{g['end']}:F> (<t:{g['end']}:R>)", inline=True)
+    e.add_field(name="Winners", value=str(g["w"]) if not ended else
+                (", ".join(f"<@{w}>" for w in g.get("winners", [])) or "No valid entries"), inline=True)
+    e.add_field(name="Host", value=f"<@{g['host']}>", inline=True)
+    reqs = []
+    if g.get("role"):
+        reqs.append(f"<@&{g['role']}>")
+    if g.get("req"):
+        reqs.append(g["req"])
+    e.add_field(name="Requirements", value="\n".join(reqs) or "None", inline=False)
+    e.add_field(name="Entries", value=str(len(g.get("e", []))), inline=True)
+    return e
+
+
+class GiveawayButton(discord.ui.DynamicItem[discord.ui.Button], template=r"mushin:gw:(?P<gid>\d+)"):
+    def __init__(self, gid):
+        super().__init__(discord.ui.Button(label="Enter", style=discord.ButtonStyle.primary, emoji="🎉",
+                                           custom_id=f"mushin:gw:{gid}"))
+        self.gid = str(gid)
+
+    @classmethod
+    async def from_custom_id(cls, inter, item, match):
+        return cls(match["gid"])
+
+    async def callback(self, inter):
+        await state_ready()
+        g = STATE["giveaways"].get(self.gid)
+        if g is None or g.get("done"):
+            return await inter.response.send_message("This giveaway has ended.", ephemeral=True)
+        if g.get("role") and not any(r.id == g["role"] for r in inter.user.roles):
+            return await inter.response.send_message(f"You need <@&{g['role']}> to enter.", ephemeral=True,
+                                                     allowed_mentions=NO_PINGS)
+        uid = inter.user.id
+        if uid in g["e"]:
+            g["e"].remove(uid)
+            note = "You left the giveaway."
+        else:
+            g["e"].append(uid)
+            note = "You're entered. Good luck!"
+        save_state()
+        await inter.response.edit_message(embed=giveaway_embed(g))
+        await inter.followup.send(note, ephemeral=True)
+
+
+def giveaway_view(gid):
+    v = discord.ui.View(timeout=None)
+    v.add_item(GiveawayButton(gid))
+    return v
+
+
+async def draw_giveaway(gid, reroll=False):
+    g = STATE["giveaways"].get(gid)
+    guild = bot.get_guild(GUILD_ID)
+    if g is None or guild is None:
+        return None
+    pool = []
+    for uid in g.get("e", []):
+        m = guild.get_member(uid)
+        if m is None or m.bot or (g.get("role") and not any(r.id == g["role"] for r in m.roles)):
+            continue
+        if reroll and uid in g.get("winners", []):
+            continue
+        pool.append(uid)
+    import random
+    winners = random.sample(pool, min(g["w"], len(pool)))
+    g["winners"], g["done"] = winners, True
+    if not reroll:
+        g["end"] = min(g["end"], int(time.time()))
+    save_state()
+    ch = guild.get_channel(g["ch"])
+    if ch is None:
+        return winners
+    try:
+        msg = ch.get_partial_message(int(gid))
+        await msg.edit(embed=giveaway_embed(g, ended=True), view=None)
+        if winners:
+            text = ", ".join(f"<@{w}>" for w in winners)
+            await msg.reply(f"🎉 {'New winner' if reroll else 'Congratulations'}: {text}! You won **{g['prize']}**. "
+                            f"Contact <@{g['host']}> to claim it.",
+                            allowed_mentions=discord.AllowedMentions(users=[discord.Object(w) for w in winners],
+                                                                     roles=False, everyone=False))
+        else:
+            await msg.reply("The giveaway ended with no valid entries.", allowed_mentions=NO_PINGS)
+    except discord.HTTPException as ex:
+        print(f"giveaway: couldn't finish {gid} ({ex})", flush=True)
+    return winners
+
+
+async def giveaway_loop():
+    while True:
+        try:
+            await asyncio.sleep(15)
+            now = time.time()
+            for gid, g in list(STATE["giveaways"].items()):
+                if not g.get("done") and g.get("end", 0) <= now:
+                    await draw_giveaway(gid)
+                elif g.get("done") and now - g.get("end", now) > 14 * 86400:
+                    STATE["giveaways"].pop(gid, None)
+                    save_state()
+        except asyncio.CancelledError:
+            return
+        except Exception as ex:
+            print(f"giveaway: loop error {type(ex).__name__}: {ex}", flush=True)
+
+
+giveaway = app_commands.Group(name="giveaway", description="Run a giveaway in 祭・events")
+
+
+@giveaway.command(name="start", description="Start a giveaway")
+@app_commands.describe(prize="What they win", winners="How many winners (1-20)", duration="How long, e.g. 30m, 1h, 2d",
+                       host="Who's giving it away (defaults to you)", requirements="Anything entrants must do",
+                       required_role="Only members with this role can enter", details="Extra details",
+                       ping="Ping the Events & Gamenights role (default no)")
+@event_staff()
+async def giveaway_start(inter: discord.Interaction, prize: str, winners: app_commands.Range[int, 1, 20],
+                         duration: str, host: discord.Member = None, requirements: str = "",
+                         required_role: discord.Role = None, details: str = "", ping: bool = False):
+    d = parse_duration(duration)
+    if d is None or d > dt.timedelta(days=30) or d < dt.timedelta(minutes=1):
+        return await inter.response.send_message("Use a duration from 1m to 30d, like 30m, 1h or 2d.", ephemeral=True)
+    await inter.response.defer(ephemeral=True)
+    await state_ready()
+    ch = chan(inter.guild, "events")
+    g = {"ch": ch.id, "prize": prize[:200], "w": int(winners), "end": int(time.time() + d.total_seconds()),
+         "host": (host or inter.user).id, "req": requirements[:500], "details": details[:1000],
+         "role": required_role.id if required_role and not required_role.is_default() else None, "e": []}
+    r = role(inter.guild, EVENT_PING_ROLE) if ping else None
+    try:
+        msg = await ch.send(content=r.mention if r else None, embed=giveaway_embed(g),
+                            allowed_mentions=discord.AllowedMentions(roles=[r], users=False, everyone=False) if r
+                            else NO_PINGS)
+        await msg.edit(view=giveaway_view(msg.id))
+    except discord.HTTPException as ex:
+        return await inter.followup.send(f"Couldn't post the giveaway: {ex.text or ex}", ephemeral=True)
+    STATE["giveaways"][str(msg.id)] = g
+    save_state()
+    await inter.followup.send(f"Giveaway started in {ch.mention}. It ends <t:{g['end']}:R>.", ephemeral=True)
+    audit(inter.user.id, "giveaway", None, prize)
+    qlog(log_embed("Giveaway started", None, C.BLUE, [("Prize", prize), ("Winners", str(winners)),
+                                                      ("Ends", f"<t:{g['end']}:F>"), ("By", inter.user.mention)]))
+
+
+def _gid_from(text):
+    m = re.search(r"(\d{15,25})\s*$", (text or "").strip())
+    return m[1] if m else None
+
+
+@giveaway.command(name="end", description="End a giveaway now and draw the winners")
+@app_commands.describe(message_id="The giveaway message's ID or link")
+@event_staff()
+async def giveaway_end(inter: discord.Interaction, message_id: str):
+    gid = _gid_from(message_id)
+    g = STATE["giveaways"].get(gid or "")
+    if g is None or g.get("done"):
+        return await inter.response.send_message("That isn't a running giveaway.", ephemeral=True)
+    await inter.response.defer(ephemeral=True)
+    w = await draw_giveaway(gid)
+    await inter.followup.send(f"Giveaway ended with {len(w or [])} winner(s).", ephemeral=True)
+
+
+@giveaway.command(name="reroll", description="Draw new winners for an ended giveaway")
+@app_commands.describe(message_id="The giveaway message's ID or link")
+@event_staff()
+async def giveaway_reroll(inter: discord.Interaction, message_id: str):
+    gid = _gid_from(message_id)
+    g = STATE["giveaways"].get(gid or "")
+    if g is None or not g.get("done"):
+        return await inter.response.send_message("That isn't an ended giveaway.", ephemeral=True)
+    await inter.response.defer(ephemeral=True)
+    w = await draw_giveaway(gid, reroll=True)
+    await inter.followup.send(f"Rerolled: {len(w or [])} new winner(s).", ephemeral=True)
+
+
+bot.tree.add_command(giveaway)
+
+
+# ───────────────────────── /wiki 典 & /verify 証 (waiting) ─────────────────────────
+WIKI_TYPES = ["Weapon", "Fighting Style", "Devil Fruit", "Haki", "Island", "Boss", "Item", "NPC", "Other"]
+
+
+@bot.tree.command(name="wiki", description="Look something up on the official Rell Seas wiki (coming soon)")
+@app_commands.rename(wtype="type")
+@app_commands.describe(wtype="What to look up", query="Name to search for")
+@app_commands.choices(wtype=[app_commands.Choice(name=t, value=t) for t in WIKI_TYPES])
+async def wiki(inter: discord.Interaction, wtype: app_commands.Choice[str], query: str = ""):
+    e = embed("Mushin's Wiki • 典", "*Coming Soon*\n\nThe official Rell Seas wiki isn't live yet. Once it is, "
+              f"**/wiki** will look up {wtype.name.lower()} info here.", "Wiki", C.GREEN)
+    await inter.response.send_message(embed=e, ephemeral=True)
+
+
+def verify_embed():
+    return embed("Mushin's Verification • 証",
+                 "*Coming Soon*\n\nThe Mushin Roblox group isn't set up yet, so verification isn't open.\n\n"
+                 "**Once it's live**\n\n• Use **/verify** with your Roblox username.\n\n"
+                 "• Request to join the Mushin Roblox group.\n\n"
+                 "• Press **Join Mushin** in 申・apply. I'll accept your request and give you Associate and your "
+                 "Authority category.", "Verification")
+
+
+@bot.tree.command(name="verify", description="Link your Roblox account (opens when the Mushin Roblox group is ready)")
+@app_commands.describe(roblox_username="Your Roblox username")
+async def verify(inter: discord.Interaction, roblox_username: str):
+    if not ROBLOX_GROUP_ID:
+        return await inter.response.send_message(embed=verify_embed(), ephemeral=True)
+    await inter.response.defer(ephemeral=True)
+    rb = await roblox_lookup(roblox_username.strip())
+    if rb is None:
+        return await inter.followup.send("I couldn't find that Roblox username. Check the spelling.", ephemeral=True)
+    STATE["roblox"][str(inter.user.id)] = {"name": rb["name"], "id": rb["id"], "pending": True,
+                                           "t": int(time.time())}
+    save_state()
+    await inter.followup.send(f"Linked **{rb['name']}**. Now request to join the Mushin Roblox group, then press "
+                              f"**Join Mushin** in <#{CH['apply']}>.", ephemeral=True)
 
 
 @bot.tree.error
@@ -1594,8 +2836,8 @@ def log_member_roles(entry, guild):
     target = f"<@{tid}>" + (f" ({entry.target})" if isinstance(entry.target, (discord.Member, discord.User)) else "")
     by_bot = bot.user is not None and entry.user_id == bot.user.id
     reason = entry.reason or ""
-    if by_bot and reason in BOT_REASONS:
-        return
+    if by_bot and (reason in BOT_REASONS or reason.startswith(("/rank by ", "/role by "))):
+        return  # the button or command logged it already, with who ran it
     imp_a = [r for r in added if important_role(r)]
     imp_r = [r for r in removed if important_role(r)]
     if imp_a or imp_r:
@@ -1941,8 +3183,11 @@ _started = False
 
 @bot.event
 async def setup_hook():
-    bot.add_dynamic_items(RuleButton, RoleCatButton, RoleSelect, InfoButton, EntryButton)
+    bot.add_dynamic_items(RuleButton, RoleCatButton, RoleSelect, InfoButton, EntryButton, BoardSelect,
+                          BoardPageButton, GiveawayButton)
     bot.add_view(OrderView())
+    bot.add_view(SupportView())
+    bot.add_view(EventView())
     bot.add_view(AckView())
     bot.add_view(JoinView())
     g = discord.Object(id=GUILD_ID)
@@ -1980,6 +3225,14 @@ async def on_ready():
         _started = True
         await load_remote_state()
         await restore_stickies()
+        g = bot.get_guild(GUILD_ID)
+        if g is not None:
+            for step, fn in (("contract board", migrate_boards), ("categories", backfill_categories)):
+                try:
+                    await fn(g)
+                except Exception as ex:  # a v1.3 step must never stop the bot from starting
+                    print(f"startup: {step} failed ({type(ex).__name__}: {ex})", flush=True)
+        asyncio.get_running_loop().create_task(giveaway_loop())
         try:
             await startup_log()
         except Exception as ex:

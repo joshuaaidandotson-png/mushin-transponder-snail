@@ -5,7 +5,7 @@ Wording comes from Joshua's drafts in each channel and the approved Rules Previe
 
 BLUE = 0x5B8DEF   # Mushin embeds
 GREEN = 0x3DDC84  # Rell Seas embeds
-VERSION = "v1.1"
+VERSION = "v1.3"
 
 
 def footer(kind):
@@ -139,14 +139,15 @@ INFO = {
     "snail": ("Transponder Snail", BLUE, "TRANSPONDER SNAIL • OUR BOT", [
         "**Rules & access**: the I Acknowledge button in 規・rules and the Join Mushin button in 申・apply.",
         "**Roles**: the buttons in 選・roles.",
-        "**/ally** (Quorum+): adds or removes an allied guild in 友・allies.",
-        "**/kos** (Executive+): adds or removes a Kill-on-Sight target in 敵・enemies.",
-        "**/order** (Executive+): issues an order to guild members in 命・orders.",
+        "**/info** (Traveler+): your Mushin card: rank, Authority, Roblox and roles.",
+        "**/support** sos (members) or asos (allied representatives): call for backup.",
+        "**/mission** (Trustee+), **/bounty** (Trustee+), **/contract** (Quorum+), **/rank** and **/role** (Executive+).",
+        "**/event** and **/giveaway** (Trustee+ or Events Coordinator).",
         "**Auto-moderation**: removes spam, scam links, invites and mass pings, and times out repeat offenders.",
     ]),
     "alliances": ("Alliances & Wars", BLUE, "ALLIANCES & WARS", [
         "**Becoming an ally**: a group's leader contacts Quorum. Once approved, Quorum logs the alliance with "
-        "/ally and the group's representatives get Allied Representative.",
+        "/contract and the group's representatives get Allied Representative.",
         "**Benefits**: shared raids and bosses, backup in fights, trade priority and a direct line to leadership.",
         "**Initiation of war**: only Quorum+ declares war. Targets go up in 敵・enemies, and orders follow in "
         "命・orders. Never start a fight in Mushin's name on your own.",
