@@ -5,7 +5,7 @@ Wording comes from Joshua's drafts in each channel and the approved Rules Previe
 
 BLUE = 0x5B8DEF   # Mushin embeds
 GREEN = 0x3DDC84  # Rell Seas embeds
-VERSION = "v1.3"
+VERSION = "v1.4"
 
 
 def footer(kind):
@@ -126,19 +126,20 @@ INFO = {
         "**Leadership**\n{leaders}",
         "**Ladder** (lowest to highest): Traveler → Associate → Agent → Enforcer → Trustee → Executive → "
         "Quorum → Vice-President → President",
-        "Executives moderate the server and issue orders.",
+        "Executives moderate the server. Trustees and above assign missions.",
         "Quorum and above lead the guild and approve alliances.",
-        "Promotions come from activity, answering orders and showing up for the guild.",
+        "Promotions come from activity, completing missions and showing up for the guild.",
     ]),
     "join": ("How to Join", BLUE, "HOW TO JOIN", [
         "Read 規・rules and press **I Acknowledge** to get Mushin Key and unlock the server.",
         "Press **Join Mushin** in 申・apply. You start as an Associate.",
         "Pick your roles in 選・roles.",
-        "Attend trainings and events and answer orders to rank up, in PvE or PvP.",
+        "Attend trainings and events and complete missions to rank up, in PvE or PvP.",
     ]),
     "snail": ("Transponder Snail", BLUE, "TRANSPONDER SNAIL • OUR BOT", [
         "**Rules & access**: the I Acknowledge button in 規・rules and the Join Mushin button in 申・apply.",
         "**Roles**: the buttons in 選・roles.",
+        "**/commands**: every command you can use. **/mastery**: each occupation's mastery role and its holders.",
         "**/info** (Traveler+): your Mushin card: rank, Authority, Roblox and roles.",
         "**/support** sos (members) or asos (allied representatives): call for backup.",
         "**/mission** (Trustee+), **/bounty** (Trustee+), **/contract** (Quorum+), **/rank** and **/role** (Executive+).",
@@ -149,14 +150,14 @@ INFO = {
         "**Becoming an ally**: a group's leader contacts Quorum. Once approved, Quorum logs the alliance with "
         "/contract and the group's representatives get Allied Representative.",
         "**Benefits**: shared raids and bosses, backup in fights, trade priority and a direct line to leadership.",
-        "**Initiation of war**: only Quorum+ declares war. Targets go up in 敵・enemies, and orders follow in "
-        "命・orders. Never start a fight in Mushin's name on your own.",
+        "**Initiation of war**: only Quorum+ declares war. Targets go up in 敵・enemies, and missions follow in "
+        "命・missions. Never start a fight in Mushin's name on your own.",
     ]),
     "starter": ("Starter Guide", GREEN, "Rell Seas • STARTER GUIDE", [
         "Pick a faction: Pirate, Marine, Seas Government or Revolutionary.",
         "Level up on the starter islands, then sail out with a crew.",
         "Build your fighting style: Devil Fruit, Haki, Rokushiki, Black Leg, Dragon Claw or Swordsman.",
-        "Train occupations (Doctor, Crafting, Cooking, Navigation and more) for gear and supplies.",
+        "Train occupations (Doctor, Crafting, Cooking, Navigation, Shipwright and more) for gear and supplies.",
         "Stuck? Ask a {mentor}. They're here to help new players.",
     ]),
     "fruits": ("Devil Fruits", GREEN, "Rell Seas • DEVIL FRUITS", [
@@ -194,3 +195,11 @@ def bullets(lines):
     return "\n\n".join(f"• {l}" for l in lines)
 
 COMING_SOON = "*Coming Soon*"
+
+# ───────── missions 命 (v1.4 info panel, posted once by post_mission_panel.py after approval) ─────────
+MISSIONS_TITLE = "Mushin's Mission Board • 命"
+MISSIONS_TEXT = (
+    "Welcome to the Mushin Mission Board! In this channel, you will be assigned missions by your superiors! "
+    "This is a quick and easy way to become recognized by Executives+ in Mushin and rank up. Some Missions might "
+    "be easy and some might be difficult. The only thing we ask for is effort! Good luck!"
+)
