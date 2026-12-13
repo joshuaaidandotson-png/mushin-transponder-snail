@@ -237,7 +237,6 @@ GUILD_WELCOME_TITLE = "Mushin's New Associate • 門"
 GUILD_WELCOME_TEXT = ("Please welcome {member} to Mushin! They begin as an {associate}.\n\n"
                       "*Clear your mind. Sharpen your blade.*")
 
-# ───────── guild statistics 統 (v1.5 revision 2; a panel in 報・information the bot edits in place) ─────────
+# ───────── guild statistics 統 (v1.5; rev 4: the last button on the Info panel shows them privately) ─────────
 STATS_TITLE = "Mushin's Guild Statistics • 統"
-STATS_PLACEHOLDER = ("Guild Statistics start counting once Transponder Snail v1.5 is running. This panel updates "
-                     "itself every 10 minutes and resets every Monday at 12:00 AM Central.")
+STATS_LABEL = "Guild Statistics"

@@ -21,7 +21,8 @@ v1.5: Join Mushin sends a join request (three questions by DM; closed DMs get a 
 Quorum+ approve or deny in 聖・mary-geoise (approvals are welcomed in 議・guild-hall; the result goes to the applicant by
 DM); AutoMod without the slur and emoji-wall rules, with owner-only settings; booster perks for Divine General
 and Quorum+ (personal voice chats in the Voice category, one custom role, booster-only giveaways, double entries told
-privately); districts (Shogun set by Quorum+); /guild → Terminate; a weekly Guild Statistics panel in 報・information;
+privately); districts (Shogun set by Quorum+); /guild → Terminate; weekly Guild Statistics (the Guild Statistics
+button on the Info panel in 報・information shows them privately); personal voice chats are named 神・<their name>;
 and the commands folded into private panels: /admin /guild /events /booster /district /mushin, with /support
 standalone.
 Token comes from the DISCORD_TOKEN environment variable.
@@ -78,8 +79,7 @@ STICKY_DELAY = 5
 NO_PINGS = discord.AllowedMentions.none()
 PRESENCE = "Waiting for Rell Seas to Release"
 PANEL_TITLES = {C.WELCOME_TITLE, C.RULES_TITLE, C.ACK_TITLE, C.APPLY_TITLE, C.ROLES_TITLE, C.INFO_TITLE,
-                C.ALLIES_TITLE, C.ENEMIES_TITLE, STICKY_TITLE, C.MISSIONS_TITLE,
-                C.STATS_TITLE}   # v1.5 revision 2: the Guild Statistics panel
+                C.ALLIES_TITLE, C.ENEMIES_TITLE, STICKY_TITLE, C.MISSIONS_TITLE}
 RED, AMBER, GREY = 0xE5484D, 0xF5A524, 0x8A8F98
 LOG_VERSION = "v1.5"  # log embeds; panels carry their own footer version
 EXEC_ROLE_ID = 1567852160526323832
@@ -128,6 +128,7 @@ BOOSTER_ROLE = "Divine General"           # the Server Booster role, renamed at 
 DIVINE_DIVIDER = "神・Divine"              # divider the custom booster roles sit under (created at deploy)
 PVC_EMPTY_SECS = 300                      # personal voice chats close after 5 minutes with nobody in them
 PVC_NAME_MAX = 90
+PVC_PREFIX = "神・"                         # rev 4: personal voice chats are named 神・<name the booster typed>
 CROLE_NAME_MAX = 32
 DISTRICT_NAME_MAX = 30
 # revision 2: a Shogun (district captain) is given only by Quorum+, to anyone (no rank needed), and runs the district
@@ -856,6 +857,23 @@ class InfoButton(discord.ui.DynamicItem[discord.ui.Button], template=r"mushin:in
         _, color, title, _ = C.INFO[self.key]
         e = embed(f"__{title}__", C.COMING_SOON, "Information", color)
         await inter.response.send_message(embed=e, ephemeral=True, allowed_mentions=NO_PINGS)
+
+
+class StatsButton(discord.ui.DynamicItem[discord.ui.Button], template=r"mushin:stats"):
+    """v1.5 rev 4: the last button on the Info panel; shows this week's Guild Statistics privately."""
+    def __init__(self):
+        super().__init__(discord.ui.Button(label=C.STATS_LABEL, style=discord.ButtonStyle.success,
+                                           custom_id="mushin:stats"))
+
+    @classmethod
+    async def from_custom_id(cls, inter, item, match):
+        return cls()
+
+    async def callback(self, inter):
+        if not STATE_READY.is_set():
+            return await inter.response.send_message("Statistics are still loading. Press the button again in a "
+                                                     "moment.", ephemeral=True)
+        await inter.response.send_message(embed=stats_embed(inter.guild), ephemeral=True, allowed_mentions=NO_PINGS)
 
 
 # ───────────────────────── allies 友 / enemies 敵: the contract board (v1.3) ─────────────────────────
@@ -2911,7 +2929,7 @@ async def giveaway_loop():
             except Exception as ex:
                 print(f"voice: sweep error {type(ex).__name__}: {ex}", flush=True)
             try:
-                await stats_tick(now)  # v1.5 revision 2: Guild Statistics (weekly reset, panel edited in place)
+                await stats_tick(now)  # Guild Statistics: weekly reset + saving message counts
             except Exception as ex:
                 print(f"stats: error {type(ex).__name__}: {ex}", flush=True)
             for gid, g in list(STATE["giveaways"].items()):
@@ -3235,6 +3253,18 @@ def perk_ok(member):
 PERK_DENIED = f"Booster perks are for {BOOSTER_ROLE} (server boosters) and Quorum+."
 
 
+async def keep_pvc_prefix(before, after):
+    """Rev 4: a personal voice chat renamed in Discord (its owner can) keeps the 神・ prefix."""
+    try:
+        if before.name == after.name or str(after.id) not in STATE.get("pvc", {}) or after.name.startswith(PVC_PREFIX):
+            return False
+        await after.edit(name=pvc_name(after.name), reason="Personal voice chats keep the 神・ prefix")
+        return True
+    except (discord.HTTPException, AttributeError) as ex:
+        print(f"voice: couldn't keep the prefix ({ex})", flush=True)
+        return False
+
+
 def pvc_of(uid):
     return next((int(cid) for cid, v in STATE["pvc"].items() if v.get("o") == uid), None)
 
@@ -3243,14 +3273,23 @@ def clean_name(text, cap):
     return re.sub(r"\s+", " ", (text or "").replace("━", "").strip())[:cap].strip()
 
 
-async def create_pvc(inter, name):
+def pvc_name(typed, member=None):
+    """Rev 4: personal voice chats are named like the server's channels, 神・<the name the booster typed>. The prefix is
+    added once (not doubled if they typed it); with no name, their display name is used."""
+    rest = clean_name(typed, PVC_NAME_MAX)
+    while rest.startswith(PVC_PREFIX):
+        rest = rest[len(PVC_PREFIX):].strip()
+    if not rest and member is not None:
+        rest = clean_name(getattr(member, "display_name", None) or getattr(member, "name", ""), PVC_NAME_MAX)
+    return PVC_PREFIX + ((rest or "voice")[:PVC_NAME_MAX - len(PVC_PREFIX)].strip() or "voice")
+
+
+async def create_pvc(inter, name=None):
     g, u = inter.guild, inter.user
     if not perk_ok(u):
         return await inter.response.send_message(PERK_DENIED, ephemeral=True)
     await state_ready()
-    name = clean_name(name, PVC_NAME_MAX)
-    if not name:
-        return await inter.response.send_message("Give your voice chat a name.", ephemeral=True)
+    name = pvc_name(name, u)
     cur = pvc_of(u.id)
     have = g.get_channel(cur) if cur else None
     if have is not None:
@@ -4035,7 +4074,7 @@ async def run_verify(inter, v, ctx):
 
 # ── /booster actions
 async def run_vc_create(inter, v, ctx):
-    await create_pvc(inter, v["name"])
+    await create_pvc(inter, v.get("name"))
 
 
 async def run_vc_lock(inter, v, ctx):
@@ -4682,9 +4721,9 @@ async def pick_automod(inter, act):
     await inter.response.send_message(embed=automod_embed(), view=AutoModView(inter.user.id), ephemeral=True)
 
 
-# ── v1.5 revision 2: Guild Statistics • 統 (報・information; resets Mondays 00:00 Central; edited in place)
+# ── v1.5 revision 2: Guild Statistics • 統 (resets Mondays 00:00 Central). Rev 4: no panel message; the Guild
+# Statistics button on the Info panel (StatsButton) shows them privately.
 STATS_TITLE = C.STATS_TITLE
-STATS_EVERY = 600        # the panel is edited every 10 minutes
 STATS_SAVE_EVERY = 120   # message counts are saved with the state every 2 minutes (other counts save at once)
 STATS_TOP = 5
 STATS_KEYS = (  # key, label
@@ -4693,7 +4732,7 @@ STATS_KEYS = (  # key, label
     ("events", "Events posted"), ("giveaways", "Giveaways started"),
 )
 STATS_DIRTY = [False]
-STATS_LAST = {"edit": 0.0, "save": 0.0}
+STATS_LAST = {"save": 0.0}
 
 
 def week_start(now=None):
@@ -4714,12 +4753,12 @@ def next_week_start(now=None):
 
 
 def stats(now=None):
-    """This week's counters; rolls over (resets) when a new week has started. Keeps the panel's message id."""
+    """This week's counters; rolls over (resets) when a new week has started."""
     st = STATE.get("stats")
     wk = week_start(now)
     if not isinstance(st, dict) or st.get("week") != wk:
         old = st if isinstance(st, dict) else {}
-        st = {"week": wk, "msgs": {}, **{k: 0 for k, _ in STATS_KEYS}, "panel": old.get("panel")}
+        st = {"week": wk, "msgs": {}, **{k: 0 for k, _ in STATS_KEYS}}
         if old.get("week"):
             st["prev"] = {"week": old["week"], "msgs": sum((old.get("msgs") or {}).values()),
                           "top": sorted((old.get("msgs") or {}).items(), key=lambda x: -x[1])[:1]}
@@ -4758,49 +4797,16 @@ def stats_embed(guild, now=None):
     return e
 
 
-async def stats_panel(guild):
-    """The statistics message in 報・information (posted once at deploy; found by its title after that)."""
-    st = stats()
-    ch = chan(guild, "info")
-    if ch is None:
-        return None
-    if st.get("panel"):
-        return ch.get_partial_message(int(st["panel"]))
-    msg = await find_panel(ch, STATS_TITLE)
-    if msg is not None:
-        st["panel"] = msg.id
-        save_state()
-    return msg
-
-
 async def stats_tick(now=None, force=False):
-    """Every loop: save message counts every 2 minutes; edit the panel every 10 minutes and right after a reset."""
+    """Every loop: roll the week over on time and save message counts every 2 minutes. Returns True on a reset."""
     now = now if now is not None else time.time()
     wk = (STATE.get("stats") or {}).get("week")
-    st = stats(now)
-    rolled = wk is not None and wk != st["week"]
+    st = stats(now)   # a new week resets (and saves) here
     if STATS_DIRTY[0] and (force or now - STATS_LAST["save"] >= STATS_SAVE_EVERY):
         STATS_DIRTY[0] = False
         STATS_LAST["save"] = now
         save_state()
-    if not (force or rolled or now - STATS_LAST["edit"] >= STATS_EVERY):
-        return False
-    guild = bot.get_guild(GUILD_ID)
-    if guild is None:
-        return False
-    STATS_LAST["edit"] = now
-    try:
-        msg = await stats_panel(guild)
-        if msg is None:
-            return False
-        await msg.edit(embed=stats_embed(guild, now))
-        return True
-    except discord.NotFound:
-        st["panel"] = None  # deleted by hand: found again by title (or posted again by the deploy script)
-        save_state()
-    except discord.HTTPException as ex:
-        print(f"stats: couldn't update the panel ({ex})", flush=True)
-    return False
+    return wk is not None and wk != st["week"]
 
 
 def stat_rank_change(before, after):
@@ -4885,9 +4891,12 @@ ACT_LIST = [
     Act("giveaway_reroll", "events", "Reroll Giveaway", "event", "Picks new winners for a giveaway that ended.", None,
         pick=pick_giveaway_msg),
     # /booster 神
-    Act("vc_create", "booster", "Create Voice Chat", "perk", "Creates your own voice chat in the Voice category. You can "
-        "mute, deafen and move people in it. It closes after 5 minutes with nobody in it.", run_vc_create,
-        [Field("name", "text", "Voice chat name", max_length=PVC_NAME_MAX)], B_PRIMARY, title="Personal Voice Chat"),
+    Act("vc_create", "booster", "Create Voice Chat", "perk", "Creates your own voice chat in the Voice category, named "
+        "神・ and the name you choose. You can mute, deafen and move people in it. It closes after 5 minutes with "
+        "nobody in it.", run_vc_create,
+        [Field("name", "text", "Voice chat name (神・ is added for you)", required=False,
+               max_length=PVC_NAME_MAX - len(PVC_PREFIX), placeholder="Leave empty to use your display name")],
+        B_PRIMARY, title="Personal Voice Chat"),
     Act("vc_lock", "booster", "Lock Voice Chat", "perk", "Locks your voice chat so nobody new can join.", run_vc_lock),
     Act("vc_unlock", "booster", "Unlock Voice Chat", "perk", "Unlocks your voice chat.", run_vc_unlock),
     Act("vc_close", "booster", "Close Voice Chat", "perk", "Closes your voice chat now.", run_vc_close, (), B_DANGER),
@@ -5740,6 +5749,7 @@ async def on_guild_channel_update(before, after):
     """Position and category moves (the audit log doesn't record reorders)."""
     if after.guild.id != GUILD_ID:
         return
+    await keep_pvc_prefix(before, after)
     if before.category_id != after.category_id:
         batch("chanmove", "Channels moved",
               f"• {after.mention}: {before.category.name if before.category else 'no category'} → "
@@ -5885,7 +5895,7 @@ _started = False
 
 @bot.event
 async def setup_hook():
-    bot.add_dynamic_items(RuleButton, RoleCatButton, RoleSelect, InfoButton, EntryButton, BoardSelect,
+    bot.add_dynamic_items(RuleButton, RoleCatButton, RoleSelect, InfoButton, StatsButton, EntryButton, BoardSelect,
                           BoardPageButton, GiveawayButton, ContractAgreementButton, ApplicationButton, ActionButton)
     bot.add_view(MissionView())
     bot.add_view(SupportView())
