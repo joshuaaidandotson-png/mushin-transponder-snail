@@ -3,9 +3,13 @@
 Wording comes from Joshua's drafts in each channel and the approved Rules Preview v3 (Dec 9, 2026).
 """
 
-BLUE = 0x5B8DEF   # Mushin embeds
+# v1.5 revision 2: Mushin embeds use the server icon's hue (250°, measured Dec 13, 2026 from the guild icon: the
+# icon's bright indigo #7158EB). Discord buttons can't take a colour; blurple is the nearest button style to it.
+MUSHIN = 0x7158EB
+BLUE = MUSHIN     # Mushin embeds (kept under the old name so every embed picks it up)
+DIVINE = 0xF47FFF  # Divine General (the Server Booster role) colour as read Dec 13, 2026; the bot reads it live
 GREEN = 0x3DDC84  # Rell Seas embeds
-VERSION = "v1.4"
+VERSION = "v1.5"
 
 
 def footer(kind):
@@ -41,7 +45,7 @@ RULES = {
         "Use common sense. If something feels wrong to post or do, don't. A missing rule isn't permission.",
         "Respect commanding authority. Follow the orders of the President, Vice-President, Quorum and "
         "Executives, in the server and in game. If you disagree, raise it calmly with them afterward.",
-        "Respect every member. No harassment, bullying, slurs, hate speech or threats.",
+        "Respect every member. No harassment, bullying or threats.",
         "Keep arguments civil. Take personal disputes to DMs or to staff.",
         "Represent Mushin well in game. Don't start fights in Mushin's name without an order.",
         "Don't impersonate staff, allies or other players.",
@@ -49,12 +53,11 @@ RULES = {
     "content": ("Content & NSFW", "Ⅱ. CONTENT & NSFW", [
         "No NSFW, gore or shocking content anywhere, including profiles, names and statuses.",
         "Keep content in the channel it belongs in.",
-        "No hateful or offensive memes, images, links or nicknames.",
         "No suspicious links, IP grabbers, scams or unknown file downloads.",
         "Never share anyone's personal info, photos or private messages without their consent.",
     ]),
     "spam": ("Spam, Mentions & Ads", "Ⅲ. SPAM, MENTIONS & ADS", [
-        "No spam, message floods, or emoji or caps walls.",
+        "No spam, message floods or caps walls.",
         "No mass or unneeded pings. Use ping roles only for their purpose.",
         "No advertising other servers or groups, in channels or members' DMs, without Quorum approval.",
         "Don't ping staff for things that aren't urgent. Use <#1579775536908210186>.",
@@ -81,14 +84,27 @@ ACK_TEXT = ("Once you've read and understood the rules, press **I Acknowledge** 
 
 # ───────── apply 申 ─────────
 APPLY_TITLE = "Interested In Joining Mushin? • 申"
+# v1.5: Join Mushin sends a join request. The same three questions are asked everywhere joining is described
+# (the DMs, this panel, /verify, /mushin commands): keep them in one place.
+# Revision 3 (Joshua, Dec 13 5:08 PM): the questions come by DM again; DMs closed = a private note to turn them on.
+JOIN_QUESTIONS = (  # (numeral, question, short label)
+    ("Ⅰ", "Are you part of any other crew or organization?", "Part of another crew or organization?"),
+    ("Ⅱ", "Why do you want to join Mushin?", "Why do you want to join Mushin?"),
+    ("Ⅲ", "How can you help Mushin grow?", "How can you help Mushin grow?"),
+)
+JOIN_QUESTION_LINES = "\n\n".join(f"{n}. {q}" for n, q, _ in JOIN_QUESTIONS)
+# Revision 3: the one rank-up wording, used everywhere ranking up is described (apply panel, Info, /mushin commands)
+RANK_UP_TITLE = "Ranking Up • 階"
+RANK_UP_TEXT = ("To rank up, prove your strength against higher ranks, take part in events, stay active in Mushin, "
+                "and demonstrate your occupational expertise.")
 APPLY_TEXT = (
-    "Are you interested in joining Mushin? We have much to offer once you become an {associate}! "
-    "To join our guild, simply press the **\"Join Mushin\"** button to gain the role!\n\n"
-    "We do not require {associate}s to partake in any test or tryout to join Mushin. In order to advance "
-    "in rank, you will need to participate in trainings and events, and be recognized by the community.\n\n"
-    "**There are ways to advance through the ranks in both PvE & PvP**, and everyone has their own "
-    "expertise that Mushin values.\n\n"
-    "We hope you consider joining us!"
+    "**How to Join • 門**\n\n"
+    "Press **Join Mushin** below to request to join. Transponder Snail will message you three questions by DM, so "
+    "turn on Direct Messages from server members first:\n\n"
+    + JOIN_QUESTION_LINES + "\n\n"
+    "Quorum+ review every request, and you'll get the result by DM. Once approved, you begin as an {associate}.\n\n"
+    f"**{RANK_UP_TITLE}**\n\n"
+    + RANK_UP_TEXT
 )
 
 # ───────── roles 選 ─────────
@@ -116,7 +132,7 @@ INFO_TEXT = (
 )
 # key: (button label, color, section title, bullets). {leaders} and {mentor} are filled live by the bot.
 INFO = {
-    "hall": ("Guild Hall", BLUE, "GUILD HALL • WHAT IS MUSHIN?", [
+    "hall": ("Mushin Information", BLUE, "MUSHIN INFORMATION • WHAT IS MUSHIN?", [
         "Mushin (無心, \"no-mind\") is a Rell Seas guild for players who want to grow stronger, make friends "
         "and chase their dreams on the seas.",
         "We raid, clear dungeons, train together and back each other up in fights.",
@@ -128,22 +144,19 @@ INFO = {
         "Quorum → Vice-President → President",
         "Executives moderate the server. Trustees and above assign missions.",
         "Quorum and above lead the guild and approve alliances.",
-        "Promotions come from activity, completing missions and showing up for the guild.",
-    ]),
-    "join": ("How to Join", BLUE, "HOW TO JOIN", [
-        "Read 規・rules and press **I Acknowledge** to get Mushin Key and unlock the server.",
-        "Press **Join Mushin** in 申・apply. You start as an Associate.",
-        "Pick your roles in 選・roles.",
-        "Attend trainings and events and complete missions to rank up, in PvE or PvP.",
+        RANK_UP_TEXT,
     ]),
     "snail": ("Transponder Snail", BLUE, "TRANSPONDER SNAIL • OUR BOT", [
-        "**Rules & access**: the I Acknowledge button in 規・rules and the Join Mushin button in 申・apply.",
+        "**Rules & access**: the I Acknowledge button in 規・rules, and the Join Mushin button in 申・apply, which "
+        "messages you three questions by DM and sends your answers to Quorum+.",
         "**Roles**: the buttons in 選・roles.",
-        "**/commands**: every command you can use. **/mastery**: each occupation's mastery role and its holders.",
-        "**/info** (Traveler+): your Mushin card: rank, Authority, Roblox and roles.",
+        "**/mushin**: your Mushin card (Traveler+), mastery roles, every command you can use, the wiki and Roblox "
+        "verification.",
         "**/support** sos (members) or asos (allied representatives): call for backup.",
-        "**/mission** (Trustee+), **/bounty** (Trustee+), **/contract** (Quorum+), **/rank** and **/role** (Executive+).",
-        "**/event** and **/giveaway** (Trustee+ or Events Coordinator).",
+        "**/district**: Mushin's districts, each led by its Shogun. **/booster** (Divine General or Quorum+): your own "
+        "voice chat and custom role.",
+        "**/admin** and **/guild** (Trustee+), **/events** (Trustee+ or Events Coordinator): staff panels. Each shows "
+        "only the actions your rank can use.",
         "**Auto-moderation**: removes spam, scam links, invites and mass pings, and times out repeat offenders.",
     ]),
     "alliances": ("Alliances & Wars", BLUE, "ALLIANCES & WARS", [
@@ -203,3 +216,28 @@ MISSIONS_TEXT = (
     "This is a quick and easy way to become recognized by Executives+ in Mushin and rank up. Some Missions might "
     "be easy and some might be difficult. The only thing we ask for is effort! Good luck!"
 )
+
+# ───────── join requests 申 (v1.5, revision 3: questions and result by DM) ─────────
+JOIN_REQUEST_TITLE = "Mushin's Join Request • 申"
+JOIN_DM_INTRO = ("Thanks for pressing **Join Mushin**! Answer these three questions here, one message each. "
+                 "Quorum+ review every request, and you'll get the result here. Once approved, you begin as an "
+                 "Associate.")
+JOIN_CHECK_DMS = ("Check your DMs: I sent you three questions. Answer them there and your request goes to Quorum+.")
+JOIN_DMS_CLOSED = ("I couldn't message you. Turn on **Direct Messages** from server members (server name → Privacy "
+                   "Settings), then press **Join Mushin** again.")
+JOIN_ANSWERING = "You're already answering the join questions. Check your DMs from Transponder Snail."
+JOIN_SENT = "Your request to join Mushin was sent to Quorum+ for review. I'll message you here once it's decided."
+JOIN_TIMEOUT = ("You didn't answer in time, so your request wasn't sent. Press **Join Mushin** in 申・apply to "
+                "start again.")
+JOIN_PENDING = "Your request to join Mushin is waiting for Quorum+ review. I'll message you once it's decided."
+JOIN_APPROVED = "Your request to join Mushin was **approved**. Welcome aboard! You begin as an Associate."
+JOIN_DENIED = "Your request to join Mushin was **not approved this time**."
+# the welcome announced in 議・guild-hall when a request is approved
+GUILD_WELCOME_TITLE = "Mushin's New Associate • 門"
+GUILD_WELCOME_TEXT = ("Please welcome {member} to Mushin! They begin as an {associate}.\n\n"
+                      "*Clear your mind. Sharpen your blade.*")
+
+# ───────── guild statistics 統 (v1.5 revision 2; a panel in 報・information the bot edits in place) ─────────
+STATS_TITLE = "Mushin's Guild Statistics • 統"
+STATS_PLACEHOLDER = ("Guild Statistics start counting once Transponder Snail v1.5 is running. This panel updates "
+                     "itself every 10 minutes and resets every Monday at 12:00 AM Central.")
