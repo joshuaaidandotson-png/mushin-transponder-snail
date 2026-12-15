@@ -9,7 +9,8 @@ MUSHIN = 0x7158EB
 BLUE = MUSHIN     # Mushin embeds (kept under the old name so every embed picks it up)
 DIVINE = 0xF47FFF  # Divine General (the Server Booster role) colour as read Dec 13, 2026; the bot reads it live
 GREEN = 0x3DDC84  # Rell Seas embeds
-VERSION = "v1.5"
+VERSION = "v1.8"
+MOTTO = "Clear Your Mind, Sharpen Your Blade."
 
 
 def footer(kind):
@@ -19,7 +20,7 @@ def footer(kind):
 # ───────── welcome 門 ─────────
 WELCOME_TITLE = "Welcome To Mushin • 門"
 WELCOME_TEXT = (
-    "Welcome to the Mushin Guild! We're a community of players who strive to follow their passions, "
+    "Welcome to the Mushin Empire! We're a community of players who strive to follow their passions, "
     "sharpen their skills, and become the best they can be across the seas of Rell. "
     "We're glad to have you aboard!\n\n"
     "**Mushin Key Access**\n\n"
@@ -27,7 +28,7 @@ WELCOME_TEXT = (
     "Ⅱ. Press the **\"I Acknowledge\"** button to receive the {key}.\n\n"
     "Ⅲ. Pick your roles & classes in {roles} and check out {info} for any questions.\n\n"
     "*Thanks for joining!*\n\n"
-    "*Clear your mind. Sharpen your blade.*"
+    f"*{MOTTO}*"
 )
 
 # ───────── rules 規 ─────────
@@ -43,8 +44,8 @@ RULES_TEXT = (
 RULES = {
     "conduct": ("Conduct & Behavior", "Ⅰ. CONDUCT & BEHAVIOR", [
         "Use common sense. If something feels wrong to post or do, don't. A missing rule isn't permission.",
-        "Respect commanding authority. Follow the orders of the President, Vice-President, Quorum and "
-        "Executives, in the server and in game. If you disagree, raise it calmly with them afterward.",
+        "Respect commanding authority. Follow the orders of the Emperor, Duke, Quorum and "
+        "Paladins, and of your District Shogun within your district, in the server and in game. If you disagree, raise it calmly with them afterward.",
         "Respect every member. No harassment, bullying or threats.",
         "Keep arguments civil. Take personal disputes to DMs or to staff.",
         "Represent Mushin well in game. Don't start fights in Mushin's name without an order.",
@@ -75,7 +76,7 @@ RULES = {
         "Follow Discord's Terms of Service and Community Guidelines. You must be 13+.",
         "No exploits, hacks, macros or auto-clickers in Rell Seas.",
         "No real-money trading, account selling, or scamming in trades.",
-        "No ban evasion with alt accounts. Report exploiters and scammers to an Executive with proof.",
+        "No ban evasion with alt accounts. Report exploiters and scammers to a Paladin with proof.",
     ]),
 }
 ACK_TITLE = "Mushin's Rule Acknowledgment • 規"
@@ -102,7 +103,7 @@ APPLY_TEXT = (
     "Press **Join Mushin** below to request to join. Transponder Snail will message you three questions by DM, so "
     "turn on Direct Messages from server members first:\n\n"
     + JOIN_QUESTION_LINES + "\n\n"
-    "Quorum+ review every request, and you'll get the result by DM. Once approved, you begin as an {associate}.\n\n"
+    "Quorum+ review every request, and you'll get the result by DM. Once approved, you begin as a {associate}.\n\n"
     f"**{RANK_UP_TITLE}**\n\n"
     + RANK_UP_TEXT
 )
@@ -125,64 +126,35 @@ ROLE_CATS = {
 # ───────── information 報 ─────────
 INFO_TITLE = "Mushin's Information • 報"
 INFO_AUTHOR = "Mushin Information"
-INFO_TEXT = (
-    "Welcome to Mushin's Information center. We know joining a new guild can be confusing and intimidating, "
-    "so we created this basic FAQ to help you navigate through our guild and Rell Seas! Hopefully this will "
-    "give you great insight into our guild and the seas of Rell!"
-)
-# key: (button label, color, section title, bullets). {leaders} and {mentor} are filled live by the bot.
+INFO_TEXT = "Welcome to Mushin’s Information center. Explore the Empire, its ranks, and its alliances."
+# Information panels: unreleased areas are explicit placeholders.
 INFO = {
-    "hall": ("Mushin Information", BLUE, "MUSHIN INFORMATION • WHAT IS MUSHIN?", [
-        "Mushin (無心, \"no-mind\") is a Rell Seas guild for players who want to grow stronger, make friends "
-        "and chase their dreams on the seas.",
-        "We raid, clear dungeons, train together and back each other up in fights.",
-        "Every rank is earned through activity, loyalty and skill.",
+    "hall": ("Mushin Information", BLUE, "Mushin's Information • 報", [
+        f'Welcome to Mushin. “{MOTTO}”',
+        "Founded on December 9, 2026, Mushin is a laid-back yet competitive PvE and PvP Rell Seas empire. "
+        "We help members grow, master fruit or weapon builds, clear dungeons and take on rival crews.",
+        "**Mushin overview**\nNeutral & Detached. Open recruitment and community hangout.",
+        "**What we offer**\nStructured hierarchy, organized events, strategic alliances and an active community.",
+        "**Mushin values**\nLoyalty and respect, dedication, and discipline.",
+        "Ready to set sail? Head to <#1571648274983682068> to join as {Page}.",
     ]),
-    "ranks": ("Ranks & Hierarchy", BLUE, "RANKS & HIERARCHY", [
-        "**Leadership**\n{leaders}",
-        "**Ladder** (lowest to highest): Traveler → Associate → Agent → Enforcer → Trustee → Executive → "
-        "Quorum → Vice-President → President",
-        "Executives moderate the server. Trustees and above assign missions.",
-        "Quorum and above lead the guild and approve alliances.",
-        RANK_UP_TEXT,
+    "ranks": ("Ranks & Hierarchy", BLUE, "Mushin's Ranks & Hierarchy • 階", [
+        "Mushin's main hierarchy takes precedence over specialized roles.",
+        "**I. The Sovereignty**\n{Emperor} • Founder and head of Mushin.\n{Duke} • Second-in-command.\n"
+        "{Quorum} • The governing council.",
+        "**II. The Dukedom**\n{Paladin} • Senior operations and rank progression.\n"
+        "{Vanguard} • Veterans who assist Paladins.",
+        "**III. The Kingdom**\n{Knight} • Experienced members who mentor others.\n"
+        "{Squire} • Members who have completed Sensei-led training.\n{Page} • Starting rank.",
+        "**Sub-Ranks & Specialized Roles**\n{[+] Mushin Administrator} • Sovereignty bot tools.\n"
+        "{[+] Mushin Moderator} • Dukedom moderation tools, without Ban, Unban, Purge or Sticky. "
+        "Neither role grants Discord permissions.\n{Chief Financial Officer} • Mushin's finances.\n"
+        "**District Shoguns** • Lead their own districts.\n{Sensei} • Trains Pages.",
+        "Ready to climb the ranks? Start in <#1571648274983682068>.",
     ]),
-    "snail": ("Transponder Snail", BLUE, "TRANSPONDER SNAIL • OUR BOT", [
-        "**Rules & access**: the I Acknowledge button in 規・rules, and the Join Mushin button in 申・apply, which "
-        "messages you three questions by DM and sends your answers to Quorum+.",
-        "**Roles**: the buttons in 選・roles.",
-        "**/mushin**: your Mushin card (Traveler+), mastery roles, every command you can use, the wiki and Roblox "
-        "verification.",
-        "**/support** sos (members) or asos (allied representatives): call for backup.",
-        "**/district**: Mushin's districts, each led by its Shogun. **/booster** (Divine General or Quorum+): your own "
-        "voice chat and custom role.",
-        "**/admin** and **/guild** (Trustee+), **/events** (Trustee+ or Events Coordinator): staff panels. Each shows "
-        "only the actions your rank can use.",
-        "**Auto-moderation**: removes spam, scam links, invites and mass pings, and times out repeat offenders.",
-    ]),
-    "alliances": ("Alliances & Wars", BLUE, "ALLIANCES & WARS", [
-        "**Becoming an ally**: a group's leader contacts Quorum. Once approved, Quorum logs the alliance with "
-        "/contract and the group's representatives get Allied Representative.",
-        "**Benefits**: shared raids and bosses, backup in fights, trade priority and a direct line to leadership.",
-        "**Initiation of war**: only Quorum+ declares war. Targets go up in 敵・enemies, and missions follow in "
-        "命・missions. Never start a fight in Mushin's name on your own.",
-    ]),
-    "starter": ("Starter Guide", GREEN, "Rell Seas • STARTER GUIDE", [
-        "Pick a faction: Pirate, Marine, Seas Government or Revolutionary.",
-        "Level up on the starter islands, then sail out with a crew.",
-        "Build your fighting style: Devil Fruit, Haki, Rokushiki, Black Leg, Dragon Claw or Swordsman.",
-        "Train occupations (Doctor, Crafting, Cooking, Navigation, Shipwright and more) for gear and supplies.",
-        "Stuck? Ask a {mentor}. They're here to help new players.",
-    ]),
-    "fruits": ("Devil Fruits", GREEN, "Rell Seas • DEVIL FRUITS", [
-        "**Logia**: become an element, like fire, ice or smoke.",
-        "**Zoan**: transform into an animal or hybrid form.",
-        "**Paramecia**: unique powers that change your body or the world around you.",
-        "Every fruit user loses the ability to swim.",
-    ]),
-    "haki": ("Haki", GREEN, "Rell Seas • HAKI", [
-        "**Haoshoku** (Conqueror's): overpower weaker enemies with sheer will.",
-        "**Busoshoku** (Armament): harden your body to block and hit harder, even against Logia users.",
-        "**Kenbunshoku** (Observation): sense and dodge incoming attacks.",
+    "alliances": ("Alliances & Wars", BLUE, "Mushin's Alliances & Wars • 盟", [
+        "Check this panel for official information on Mushin’s alliances and conflicts. This section is still under development.",
+        "N/A",
     ]),
 }
 
@@ -233,10 +205,12 @@ JOIN_PENDING = "Your request to join Mushin is waiting for Quorum+ review. I'll 
 JOIN_APPROVED = "Your request to join Mushin was **approved**. Welcome aboard! You begin as an Associate."
 JOIN_DENIED = "Your request to join Mushin was **not approved this time**."
 # the welcome announced in 議・guild-hall when a request is approved
-GUILD_WELCOME_TITLE = "Mushin's New Associate • 門"
-GUILD_WELCOME_TEXT = ("Please welcome {member} to Mushin! They begin as an {associate}.\n\n"
-                      "*Clear your mind. Sharpen your blade.*")
+GUILD_WELCOME_TITLE = "Mushin's New Page • 門"
+GUILD_WELCOME_TEXT = ("Please welcome {member} to Mushin! They begin as a {associate}.\n\n"
+                      f"*{MOTTO}*")
 
-# ───────── guild statistics 統 (v1.5; rev 4: the last button on the Info panel shows them privately) ─────────
-STATS_TITLE = "Mushin's Guild Statistics • 統"
-STATS_LABEL = "Guild Statistics"
+# Preview only: public announcement is a separate, approval-gated action.
+ANNOUNCEMENT_TITLE = "Mushin Empire • 告"
+ANNOUNCEMENT_PREVIEW = (f"*{MOTTO}*\n\nFind your way with **/mushin**. The directory points to Apply, "
+                        "Information, Announcements, Rules and Lounge. Management buttons only show "
+                        "the tools available to your role. For internal backup, Page and above can use **/support sos**.")

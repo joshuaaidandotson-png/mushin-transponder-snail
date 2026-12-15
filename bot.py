@@ -21,8 +21,7 @@ v1.5: Join Mushin sends a join request (three questions by DM; closed DMs get a 
 Quorum+ approve or deny in 聖・mary-geoise (approvals are welcomed in 議・guild-hall; the result goes to the applicant by
 DM); AutoMod without the slur and emoji-wall rules, with owner-only settings; booster perks for Divine General
 and Quorum+ (personal voice chats in the Voice category, one custom role, booster-only giveaways, double entries told
-privately); districts (Shogun set by Quorum+); /guild → Terminate; weekly Guild Statistics (the Guild Statistics
-button on the Info panel in 報・information shows them privately); personal voice chats are named 神・<their name>;
+privately); districts (Shogun set by Quorum+); /guild → Terminate; personal voice chats are named 神・<their name>;
 and the commands folded into private panels: /admin /guild /events /booster /district /mushin, with /support
 standalone.
 Token comes from the DISCORD_TOKEN environment variable.
@@ -48,6 +47,8 @@ import content as C
 GUILD_ID = 1567848255138566154
 CH = {
     "welcome": 1571648237532741715,
+    "announcements": 1571648329442525204,
+    "lounge": 1571648437919678545,
     "rules": 1571648256130416801,
     "apply": 1571648274983682068,
     "roles": 1571648295174938784,
@@ -70,7 +71,7 @@ ALLY_REP_ROLE = "Allied Representative"
 RANKS = ["Associate", "Agent", "Enforcer", "Trustee", "Executive", "Quorum", "Vice-President", "President"]
 STAFF_ROLES = {"President", "Vice President", "Vice-President", "Quorum", "Executive", "[+] Guild Administrator"}
 HERE = os.path.dirname(os.path.abspath(__file__))
-WELCOME_BANNER = "banner_welcome.png"
+WELCOME_BANNER = "02-welcome.png"
 LIST_BANNERS = {"allies": ("banner_allies.png", "allies_v6.png"), "enemies": ("banner_enemies.png", "enemies_v6.png")}
 STATE_FILE = os.path.join(HERE, "state.json")
 STATE_TAG = "Transponder Snail state (do not delete)"
@@ -175,22 +176,38 @@ def embed(title=None, desc=None, kind="Guild", color=C.BLUE, author=None):
     return e
 
 
+def panel_banner(e, filename):
+    e.set_image(url=f"attachment://{filename}")
+    return discord.File(os.path.join(HERE, "assets", filename), filename=filename)
+
+
+def retain_banner_reference(message, e):
+    # Preserve the attachment association when editing banner-bearing embeds in place.
+    url = e.image.url
+    if not url:
+        return
+    for item in message.attachments:
+        if url.split("?", 1)[0].endswith("/" + item.filename):
+            e.set_image(url=f"attachment://{item.filename}")
+            break
+
+
 def role(guild, name):
     return discord.utils.get(guild.roles, name=name)
 
 
+RANK_RENAMES = {"President": "Emperor", "Vice President": "Duke", "Executive": "Paladin",
+                "Trustee": "Vanguard", "Enforcer": "Knight", "Agent": "Squire", "Associate": "Page"}
+
+
 def is_rank(guild, r):
-    """Associate or above on the ladder, by position, so renamed rank roles (Vice President) still count."""
-    assoc = role(guild, "Associate")
-    if assoc is None or not isinstance(r, discord.Role):
-        return isinstance(r, discord.Role) and r.name in RANKS
-    return (r.position >= assoc.position and not r.managed and not r.name.startswith("━")
-            and r.id not in CATEGORY_IDS and r.id not in PROTECTED_ROLE_IDS)
+    """Recognize the exact ladder roles; unrelated or district roles never confer rank."""
+    return isinstance(r, discord.Role) and not r.managed and r.id in RANK_IDS.values()
 
 
 def rank_role(guild, name):
     rid = RANK_IDS.get(name)
-    return (guild.get_role(rid) if rid else None) or role(guild, name) or role(guild, name.replace(" ", "-"))
+    return (guild.get_role(rid) if rid else None) or role(guild, RANK_RENAMES.get(name, name)) or role(guild, name) or role(guild, name.replace(" ", "-"))
 
 
 def top_rank(member):
@@ -358,7 +375,7 @@ DEFAULT_STATE = {"warns": {}, "mwarns": {}, "stickies": {}, "locks": {},
                  "districts": {},   # district id -> {"name", "role", "cat", "ch": {key: id}, "shogun", "t", "by"}
                  # v1.5 revision 2
                  "automod": {},     # AutoMod settings the owner changed (rule -> values); unset = defaults
-                 "stats": {}}       # this week's Guild Statistics (see "guild statistics" below)
+                 "stats": {}}       # Retired feature: preserve old counters during state migrations; no new collection.
 AUDIT_MAX = 1500
 
 
@@ -726,7 +743,6 @@ async def decide_application(inter, uid, approve):
             except discord.HTTPException as ex:
                 return await inter.followup.send(f"I couldn't update their roles: {ex.text or ex}", ephemeral=True)
             await roblox_accept_join(member)  # no-op until the Mushin Roblox group exists
-            stat_bump("approved")
             await announce_new_member(g, member)
             told = await dm_embed(member, embed(C.JOIN_REQUEST_TITLE, C.JOIN_APPROVED, "Apply", C.GREEN))
             word, color, note = "Approved", C.GREEN, f"Approved by {u.mention} • <t:{now}:R>"
@@ -840,11 +856,21 @@ class RoleSelect(discord.ui.DynamicItem[discord.ui.Select], template=r"mushin:rs
 
 
 # ───────────────────────── information 報 ─────────────────────────
+def information_section(guild, key):
+    _, color, title, blocks = C.INFO[key]
+    def tag(match):
+        name = match.group(1)
+        found = role(guild, name)
+        return found.mention if found else "@" + name
+    description = "\n\n━━━━━━━━━━━━━━━━━━━━━━━━\n\n".join(blocks)
+    return embed(title, re.sub(r"\{([^}]+)\}", tag, description), "Information", color)
+
+
 class InfoButton(discord.ui.DynamicItem[discord.ui.Button], template=r"mushin:info:(?P<key>\w+)"):
     def __init__(self, key):
         sec = C.INFO.get(key, (key, C.BLUE))
-        style = discord.ButtonStyle.success if sec[1] == C.GREEN else discord.ButtonStyle.primary
-        super().__init__(discord.ui.Button(label=sec[0], style=style, custom_id=f"mushin:info:{key}"))
+        super().__init__(discord.ui.Button(label=sec[0], style=discord.ButtonStyle.primary,
+                                           custom_id=f"mushin:info:{key}"))
         self.key = key
 
     @classmethod
@@ -854,26 +880,9 @@ class InfoButton(discord.ui.DynamicItem[discord.ui.Button], template=r"mushin:in
     async def callback(self, inter):
         if self.key not in C.INFO:
             return await inter.response.send_message("That section no longer exists.", ephemeral=True)
-        _, color, title, _ = C.INFO[self.key]
-        e = embed(f"__{title}__", C.COMING_SOON, "Information", color)
-        await inter.response.send_message(embed=e, ephemeral=True, allowed_mentions=NO_PINGS)
-
-
-class StatsButton(discord.ui.DynamicItem[discord.ui.Button], template=r"mushin:stats"):
-    """v1.5 rev 4: the last button on the Info panel; shows this week's Guild Statistics privately."""
-    def __init__(self):
-        super().__init__(discord.ui.Button(label=C.STATS_LABEL, style=discord.ButtonStyle.success,
-                                           custom_id="mushin:stats"))
-
-    @classmethod
-    async def from_custom_id(cls, inter, item, match):
-        return cls()
-
-    async def callback(self, inter):
-        if not STATE_READY.is_set():
-            return await inter.response.send_message("Statistics are still loading. Press the button again in a "
-                                                     "moment.", ephemeral=True)
-        await inter.response.send_message(embed=stats_embed(inter.guild), ephemeral=True, allowed_mentions=NO_PINGS)
+        e = information_section(inter.guild, self.key)
+        art = {"hall":"06-information.png","ranks":"07-ranks-and-hierarchy.png","alliances":"12-wave-alliance.png"}[self.key]
+        await inter.response.send_message(embed=e, file=panel_banner(e, art), ephemeral=True, allowed_mentions=NO_PINGS)
 
 
 # ───────────────────────── allies 友 / enemies 敵: the contract board (v1.3) ─────────────────────────
@@ -1560,7 +1569,7 @@ class MissionView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="Acknowledge", style=discord.ButtonStyle.primary, custom_id="mushin:order_ack")
+    @discord.ui.button(label="Acknowledge", style=discord.ButtonStyle.danger, custom_id="mushin:order_ack")
     async def ack(self, inter, button):
         e = inter.message.embeds[0]
         field = next((f for f in e.fields if f.name.startswith("Acknowledged")), None)
@@ -1570,11 +1579,12 @@ class MissionView(discord.ui.View):
         current.append(inter.user.mention)
         e.clear_fields()
         e.add_field(name=f"Acknowledged ({len(current)})", value=", ".join(current)[:1024], inline=False)
+        retain_banner_reference(inter.message, e)
         await inter.response.edit_message(embed=e)
 
 
 def mission_embed(user, text):
-    e = embed(MISSION_TITLE, f"{user.mention} has assigned Mushin a mission!\n\n**{text}**", "Missions")
+    e = embed(MISSION_TITLE, f"{user.mention} has assigned Mushin a mission. Read the details, then press **Acknowledge**.\n\n**{text}**", "Missions", 0xDC143C)
     e.add_field(name="Acknowledged (0)", value="—", inline=False)
     return e
 
@@ -1630,13 +1640,13 @@ async def adopt_missions(guild):
 @rank_at_least("Trustee")
 async def mission(inter: discord.Interaction, mission: str):
     c = chan(inter.guild, "missions")
-    msg = await c.send(content="@here", embed=mission_embed(inter.user, mission), view=MissionView(),
+    e = mission_embed(inter.user, mission)
+    msg = await c.send(content="@here", embed=e, file=panel_banner(e, "10-missions.png"), view=MissionView(),
                        allowed_mentions=discord.AllowedMentions(everyone=True, users=False, roles=False))
     schedule_mission_delete(msg.id, c.id, time.time())
     await inter.response.send_message(f"Mission posted in {c.mention}. It deletes itself in 12 hours.",
                                       ephemeral=True)
     audit(inter.user.id, "mission", None, mission)
-    stat_bump("missions")
     await log(inter.guild, "Mission assigned", f"{inter.user.mention}: {mission}")
 
 
@@ -2254,11 +2264,6 @@ async def on_member_update(before: discord.Member, after: discord.Member):
     if after.guild.id != GUILD_ID or after.bot or before.roles == after.roles:
         return
     changed = set(before.roles) ^ set(after.roles)
-    if any(is_rank(after.guild, r) for r in changed):
-        try:
-            stat_rank_change(before, after)  # v1.5 revision 2: Guild Statistics
-        except Exception as ex:
-            print(f"stats: rank change not counted ({type(ex).__name__}: {ex})", flush=True)
     if any(is_rank(after.guild, r) or r.id in CATEGORY_IDS for r in changed) or \
             (str(after.id) in STATE["croles"] and is_booster(before) != is_booster(after)):
         schedule_category_sync(after.guild, after.id)
@@ -2403,7 +2408,7 @@ async def role_cmd(inter: discord.Interaction, member: discord.Member, target_ro
 
 
 # ───────────────────────── /support 救 ─────────────────────────
-SUPPORT_TITLES = {"sos": "Mushin's SOS • 救", "asos": "Allied SOS • 救"}
+SUPPORT_TITLES = {"sos": "Mushin's Backup Request", "asos": "Allied SOS • 救"}
 
 
 def caller_id(e):
@@ -2424,24 +2429,29 @@ def support_embed(kind, member, details, server, roblox, alliance=None):
     return e
 
 
+async def acknowledge_backup(inter):
+    e = inter.message.embeds[0]
+    idx = next((i for i, f in enumerate(e.fields) if f.name.startswith("Acknowledged")), None)
+    current = [] if idx is None or e.fields[idx].value == "—" else e.fields[idx].value.split(", ")
+    if inter.user.mention in current:
+        return await inter.response.send_message("You're already on the way list.", ephemeral=True)
+    current.append(inter.user.mention)
+    val = ", ".join(current)[:1024]
+    if idx is None:
+        e.add_field(name=f"Acknowledged ({len(current)})", value=val, inline=False)
+    else:
+        e.set_field_at(idx, name=f"Acknowledged ({len(current)})", value=val, inline=False)
+    retain_banner_reference(inter.message, e)
+    await inter.response.edit_message(embed=e)
+
+
 class SupportView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
     @discord.ui.button(label="Acknowledge", style=discord.ButtonStyle.primary, custom_id="mushin:sos_ack")
     async def ack(self, inter, button):
-        e = inter.message.embeds[0]
-        idx = next((i for i, f in enumerate(e.fields) if f.name.startswith("Acknowledged")), None)
-        current = [] if idx is None or e.fields[idx].value == "—" else e.fields[idx].value.split(", ")
-        if inter.user.mention in current:
-            return await inter.response.send_message("You're already on the way list.", ephemeral=True)
-        current.append(inter.user.mention)
-        val = ", ".join(current)[:1024]
-        if idx is None:
-            e.add_field(name=f"Acknowledged ({len(current)})", value=val, inline=False)
-        else:
-            e.set_field_at(idx, name=f"Acknowledged ({len(current)})", value=val, inline=False)
-        await inter.response.edit_message(embed=e)
+        await acknowledge_backup(inter)
 
     @discord.ui.button(label="Resolved", style=discord.ButtonStyle.secondary, custom_id="mushin:sos_done")
     async def done(self, inter, button):
@@ -2464,50 +2474,81 @@ def alliance_of(member_id):
     return ", ".join(names) or None
 
 
-@bot.tree.command(name="support", description="Call for backup: sos for guild members, asos for allied representatives")
-@app_commands.rename(kind="type", roblox_username="roblox_username")
-@app_commands.describe(kind="sos (Mushin members) or asos (allied representatives)",
-                       details="What's happening and what you need",
-                       server="Your Rell Seas server (name, code or link) so people can find you",
-                       roblox_username="Your Roblox username (so people can find you in game)")
-@app_commands.choices(kind=[app_commands.Choice(name="sos", value="sos"),
-                            app_commands.Choice(name="asos", value="asos")])
-async def support(inter: discord.Interaction, kind: app_commands.Choice[str], details: str, server: str = "",
-                  roblox_username: str = ""):
+SUPPORT_COPY = ("**Backup**\nRequest help from Mushin members in Rell Seas. Include what’s happening and where responders can find you. "
+                f"When you submit the form, the bot posts your request in <#{CH['support']}>.")
+
+
+def eligible_for_backup(user):
+    return top_rank(user) is not None
+
+
+def support_panel():
+    return embed("Mushin's Support • 救", SUPPORT_COPY, "Support")
+
+
+class BackupModal(discord.ui.Modal, title="Mushin's Backup Request"):
+    details = discord.ui.TextInput(label="Details", style=discord.TextStyle.paragraph, min_length=1, max_length=1500)
+    server = discord.ui.TextInput(label="Server", required=False, max_length=200)
+    roblox = discord.ui.TextInput(label="Roblox Username", required=False, max_length=60)
+
+    async def on_submit(self, inter):
+        if not eligible_for_backup(inter.user):
+            return await inter.response.send_message(embed=support_panel(), ephemeral=True, allowed_mentions=NO_PINGS)
+        await post_backup(inter, self.details.value, self.server.value, self.roblox.value)
+
+
+class BackupEntry(discord.ui.View):
+    def __init__(self, user_id):
+        super().__init__(timeout=900)
+        self.user_id = user_id
+
+    @discord.ui.button(label="Backup", style=discord.ButtonStyle.primary)
+    async def open(self, inter, button):
+        if inter.user.id != self.user_id or not eligible_for_backup(inter.user):
+            return await inter.response.send_message(embed=support_panel(), ephemeral=True, allowed_mentions=NO_PINGS)
+        await inter.response.send_modal(BackupModal())
+
+
+@bot.tree.command(name="support", description="Open Mushin’s support and request backup")
+async def support(inter: discord.Interaction):
+    kw = {"view": BackupEntry(inter.user.id)} if eligible_for_backup(inter.user) else {}
+    await inter.response.send_message(embed=support_panel(), ephemeral=True, allowed_mentions=NO_PINGS, **kw)
+
+
+async def post_backup(inter, details, server, roblox_username):
     g, u = inter.guild, inter.user
-    boss = u.id == g.owner_id or u.guild_permissions.administrator
-    rep = g.get_role(ALLY_REP_ROLE_ID) or role(g, ALLY_REP_ROLE)
-    if kind.value == "sos" and not (boss or top_rank(u) is not None):
-        return await inter.response.send_message("**sos** is for Mushin members. Allied representatives use **asos**.",
-                                                 ephemeral=True)
-    if kind.value == "asos" and not (boss or (rep is not None and rep in u.roles)):
-        return await inter.response.send_message("**asos** is for allied representatives. Mushin members use **sos**.",
-                                                 ephemeral=True)
+    if not eligible_for_backup(u):
+        return await inter.response.send_message(embed=support_panel(), ephemeral=True, allowed_mentions=NO_PINGS)
     wait = SUPPORT_COOLDOWN - (time.time() - SUPPORT_LAST.get(u.id, 0))
     if wait > 0:
-        return await inter.response.send_message(f"You just called for support. Try again in {int(wait) + 1}s.",
-                                                 ephemeral=True)
-    ch = chan(g, "support" if kind.value == "sos" else "reps")
+        return await inter.response.send_message(f"You just called for support. Try again in {int(wait) + 1}s.", ephemeral=True)
+    ch = chan(g, "support")
     if ch is None:
-        return await inter.response.send_message("The support channel is missing. Contact an Executive.",
-                                                 ephemeral=True)
-    linked = linked_roblox(u.id)
-    e = support_embed(kind.value, u, details[:1500], server[:200], roblox_username[:60] or linked,
-                      alliance_of(u.id) if kind.value == "asos" else None)
+        return await inter.response.send_message("The support channel is unavailable.", ephemeral=True)
+    e = support_embed("sos", u, details.strip(), server, roblox_username or linked_roblox(u.id))
+    file = panel_banner(e, "11-buster-call.png")
     await inter.response.defer(ephemeral=True)
     bc = buster_role(g)
     try:
-        if bc is not None:  # v1.4: every call pings Buster Call (Trustee+), nothing else
-            await ch.send(content=bc.mention, embed=e, view=SupportView(),
-                          allowed_mentions=discord.AllowedMentions(roles=[bc], users=False, everyone=False))
-        else:
-            await ch.send(embed=e, view=SupportView(), allowed_mentions=NO_PINGS)
-    except discord.HTTPException as ex:
-        return await inter.followup.send(f"Couldn't post your call: {ex.text or ex}", ephemeral=True)
+        await ch.send(content=bc.mention if bc else None, embed=e, view=BackupAlertView(), file=file,
+                      allowed_mentions=discord.AllowedMentions(roles=[bc], users=False, everyone=False) if bc else NO_PINGS)
+    except discord.HTTPException:
+        return await inter.followup.send("I couldn’t post your backup request. Try again in a moment.", ephemeral=True)
     SUPPORT_LAST[u.id] = time.time()
-    await inter.followup.send(f"Support call posted in {ch.mention}.", ephemeral=True)
-    qlog(log_embed(f"Support call • {kind.value}", None, AMBER,
+    await inter.followup.send(embed=embed("Mushin's Support » Support Confirmation • 確",
+                                        f"Help is on the way. Check {ch.mention}.", "Support"),
+                                allowed_mentions=NO_PINGS, ephemeral=True)
+    qlog(log_embed("Support call • sos", None, AMBER,
                    [("Caller", f"{u.mention} ({u})"), ("Channel", ch.mention), ("Details", details)]))
+
+
+class BackupAlertView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="Acknowledge", style=discord.ButtonStyle.primary, custom_id="mushin:backup_ack")
+    async def ack(self, inter, button):
+        await acknowledge_backup(inter)
 
 
 # ───────────────────────── /info 録 ─────────────────────────
@@ -2723,12 +2764,9 @@ def parse_when(date_text, time_text, tz_name=CENTRAL, now=None):
 def event_staff():
     async def predicate(inter: discord.Interaction):
         u, g = inter.user, inter.guild
-        tr, ec = role(g, "Trustee"), role(g, "[-] Events Coordinator")
-        if (u.id == g.owner_id or u.guild_permissions.administrator or (tr and u.top_role >= tr)
-                or (ec and ec in u.roles)):
+        if can_use(u, "event"):
             return True
-        await inter.response.send_message("You need Trustee or higher, or Events Coordinator, for this.",
-                                          ephemeral=True)
+        await open_panel(inter, "events")
         return False
     return app_commands.check(predicate)
 
@@ -2791,7 +2829,6 @@ async def event_cmd(inter: discord.Interaction, etype: app_commands.Choice[str],
     await inter.followup.send(f"Event posted in {ch.mention}." + ("" if ts else " I couldn't read that date/time, so "
                                                                  "it's shown as typed."), ephemeral=True)
     audit(inter.user.id, "event", host.id, f"{etype.value} {date} {time}")
-    stat_bump("events")
     qlog(log_embed("Event posted", None, C.BLUE, [("Type", etype.value), ("Host", host.mention),
                                                   ("By", inter.user.mention)]))
 
@@ -2928,10 +2965,6 @@ async def giveaway_loop():
                 await sweep_pvcs(now)  # v1.5: personal voice chats empty for 5 minutes
             except Exception as ex:
                 print(f"voice: sweep error {type(ex).__name__}: {ex}", flush=True)
-            try:
-                await stats_tick(now)  # Guild Statistics: weekly reset + saving message counts
-            except Exception as ex:
-                print(f"stats: error {type(ex).__name__}: {ex}", flush=True)
             for gid, g in list(STATE["giveaways"].items()):
                 if not g.get("done") and g.get("end", 0) <= now:
                     await draw_giveaway(gid)
@@ -2982,7 +3015,6 @@ async def giveaway_start(inter: discord.Interaction, prize: str, winners: app_co
     save_state()
     await inter.followup.send(f"Giveaway started in {ch.mention}. It ends <t:{g['end']}:R>.", ephemeral=True)
     audit(inter.user.id, "giveaway", None, prize)
-    stat_bump("giveaways")
     qlog(log_embed("Giveaway started", None, C.BLUE, [("Prize", prize), ("Winners", str(winners)),
                                                       ("Ends", f"<t:{g['end']}:F>"),
                                                       ("Entry", f"{BOOSTER_ROLE} only" if g["boost"] else
@@ -3151,9 +3183,12 @@ def can_use(member, req):
         return member.id == g.owner_id
     if member.id == g.owner_id or member.guild_permissions.administrator or req == "all":
         return True
-    at_least = lambda name: (lambda r: r is not None and member.top_role >= r)(role(g, name))
+    current_rank = top_rank(member)
+    at_least = lambda name: (lambda r: r is not None and current_rank is not None
+                                      and current_rank.position >= r.position)(rank_role(g, name))
     if req == "traveler":
-        return at_least("Traveler")
+        traveler = role(g, "Traveler")
+        return current_rank is not None or (traveler is not None and traveler in getattr(member, "roles", ()))
     if req == "member":
         return top_rank(member) is not None
     if req == "rep":
@@ -3847,6 +3882,16 @@ class Act:
 
 
 def act_allowed(member, act):
+    if act.group == "admin" and act.req != "owner":
+        if member.id == member.guild.owner_id:
+            return True
+        administrator = role(member.guild, "[+] Mushin Administrator")
+        moderator = role(member.guild, "[+] Mushin Moderator")
+        roles = getattr(member, "roles", ())
+        if administrator is not None and administrator in roles:
+            return True
+        sensitive = {"ban", "unban", "purge", "sticky_set", "sticky_remove"}
+        return moderator is not None and moderator in roles and act.key not in sensitive
     return can_use(member, act.req)
 
 
@@ -3860,8 +3905,9 @@ def _component(f, inter, ctx):
         kw = {"default_values": default} if default else {}
         return discord.ui.UserSelect(min_values=1 if f.required else 0, max_values=f.max_values,
                                      required=f.required, placeholder=f.placeholder, **kw)
-    if f.kind == "channel":
-        return discord.ui.ChannelSelect(channel_types=[discord.ChannelType.text], min_values=1 if f.required else 0,
+    if f.kind in {"channel", "district_channel"}:
+        channel_types = [discord.ChannelType.text] if f.kind == "channel" else [discord.ChannelType.text, discord.ChannelType.voice]
+        return discord.ui.ChannelSelect(channel_types=channel_types, min_values=1 if f.required else 0,
                                         max_values=1, required=f.required, placeholder=f.placeholder)
     if f.kind == "role":
         return discord.ui.RoleSelect(min_values=1 if f.required else 0, max_values=1, required=f.required,
@@ -4143,6 +4189,105 @@ async def run_district_remove(inter, v, ctx):
         await district_member(inter, ctx["did"], m, False)
 
 
+DISTRICT_EXTENSIONS_LOCK = asyncio.Lock()
+DISTRICT_EXTRA_RANKS = 5
+DISTRICT_CHANNEL_LIMIT = 10
+
+
+def tracked_district_ranks(d):
+    return d.get("ranks", [])
+
+
+def promoted_rank(ranks, role_ids, step):
+    """The list is ordered from lowest to highest; None means district member with no added rank."""
+    level = max((i for i, rank in enumerate(ranks) if rank["id"] in role_ids), default=-1)
+    target = level + step
+    return target if -1 <= target < len(ranks) else None
+
+
+async def run_district_extension(inter, v, ctx):
+    """All mutations are scoped to this district's tracked objects and recheck the caller at submit."""
+    async with DISTRICT_EXTENSIONS_LOCK:
+        d = STATE["districts"].get(ctx.get("did"))
+        g, u = inter.guild, inter.user
+        if d is None or not can_manage_district(u, d):
+            return await say(inter, "Only the district's Shogun or Quorum+ can manage it.")
+        membership, category, _ = await _district_objs(g, d)
+        mode = ctx["extension"]
+        ranks = tracked_district_ranks(d)
+        label = clean_name(v.get("name", ""), 45)
+        reason = f"District {mode.replace('_', ' ')} by {u}"
+        if mode in {"remove_rank", "remove_channel"} and v.get("confirm") != "DELETE":
+            return await say(inter, "No changes made. Type DELETE to confirm removal.")
+        try:
+            if mode == "add_rank":
+                if not label or len(ranks) >= DISTRICT_EXTRA_RANKS or any(r["name"].casefold() == label.casefold()
+                                                                        for r in ranks):
+                    return await say(inter, "Use a new name and keep at most five custom ranks per district.")
+                rank = await g.create_role(name=f"{d['name']} District • {label}"[:100],
+                                           permissions=discord.Permissions.none(), mentionable=False,
+                                           reason=reason)
+                d["ranks"] = ranks + [{"name": label, "id": rank.id}]
+            elif mode == "remove_rank":
+                found = next((r for r in ranks if r["name"].casefold() == label.casefold()), None)
+                if found is None:
+                    return await say(inter, "That is not a rank created for this district.")
+                rank = g.get_role(found["id"])
+                if rank is not None:
+                    await rank.delete(reason=reason)
+                d["ranks"] = [r for r in ranks if r["id"] != found["id"]]
+            elif mode in {"promote", "demote"}:
+                member = await _need_member(inter, v.get("member"))
+                if member is None:
+                    return
+                if membership is None or membership not in member.roles or member.id == d.get("shogun"):
+                    return await say(inter, "Pick a member of this district other than its Shogun.")
+                ids = {r.id for r in member.roles}
+                level = promoted_rank(ranks, ids, 1 if mode == "promote" else -1)
+                if level is None:
+                    return await say(inter, "There is no next rank in that direction.")
+                track_ids = {r["id"] for r in ranks}
+                roles = [r for r in member.roles if not r.is_default() and r.id not in track_ids]
+                if level >= 0:
+                    next_role = g.get_role(ranks[level]["id"])
+                    if next_role is None:
+                        return await say(inter, "The next role is missing. Ask staff to check the district.")
+                    roles.append(next_role)
+                # A single role-list update, preserving every role unrelated to this district.
+                await member.edit(roles=roles, reason=reason)
+            elif mode == "add_channel":
+                if category is None or not label or len(d.get("ch", {})) >= DISTRICT_CHANNEL_LIMIT:
+                    return await say(inter, "A named channel and an existing category are required (ten channels max).")
+                if any(ch.name.casefold() == label.casefold() for ch in category.channels):
+                    return await say(inter, "This district already has a channel with that name.")
+                create = g.create_voice_channel if v.get("type") == "voice" else g.create_text_channel
+                ch = await create(label, category=category, reason=reason)
+                d.setdefault("ch", {})[f"extra:{ch.id}"] = ch.id
+            elif mode == "remove_channel":
+                ch = v.get("channel")
+                if ch is None or category is None or ch.category_id != category.id:
+                    return await say(inter, "Pick a channel belonging to this district.")
+                key = next((k for k, cid in d.get("ch", {}).items()
+                            if k.startswith("extra:") and cid == ch.id), None)
+                if key is None:
+                    return await say(inter, "Only extra channels created by District Management can be removed here.")
+                await ch.delete(reason=reason)
+                d["ch"].pop(key)
+            else:
+                return await say(inter, "Unknown action. No changes made.")
+        except discord.HTTPException:
+            return await say(inter, "Discord did not confirm the change. Check the district before trying again.")
+        save_state()
+        audit(u.id, f"district {mode}", None, d["name"])
+        return await say(inter, f"Done in {d['name']} District.")
+
+
+def district_extension(mode):
+    async def run(inter, values, ctx):
+        await run_district_extension(inter, values, {**ctx, "extension": mode})
+    return run
+
+
 async def run_district_info(inter, v, ctx):
     d = STATE["districts"].get(ctx.get("did"))
     if d is None:
@@ -4343,7 +4488,7 @@ class EventSetupView(PickView):
 
     async def cont(self, i):
         if not can_use(i.user, "event"):
-            return await say(i, "You need Trustee or higher, or Events Coordinator, for this.")
+            return await open_panel(i, "events")
         if not self.vals["type"]:
             return await say(i, "Pick the event type first.")
         await i.response.send_modal(ActionModal(ACTIONS["event_post"], dict(self.vals), i))
@@ -4388,7 +4533,7 @@ class GiveawaySetupView(PickView):
 
     async def cont(self, i):
         if not can_use(i.user, "event"):
-            return await say(i, "You need Trustee or higher, or Events Coordinator, for this.")
+            return await open_panel(i, "events")
         await i.response.send_modal(ActionModal(ACTIONS["giveaway_post"], dict(self.vals), i))
 
 
@@ -4424,7 +4569,7 @@ async def pick_giveaway_msg(inter, act):
 
     async def chosen(i):
         if not can_use(i.user, "event"):
-            return await say(i, "You need Trustee or higher, or Events Coordinator, for this.")
+            return await open_panel(i, "events")
         fn = giveaway_end if ending else giveaway_reroll
         await fn.callback(i, sel.values[0])
     sel.callback = chosen
@@ -4721,104 +4866,6 @@ async def pick_automod(inter, act):
     await inter.response.send_message(embed=automod_embed(), view=AutoModView(inter.user.id), ephemeral=True)
 
 
-# ── v1.5 revision 2: Guild Statistics • 統 (resets Mondays 00:00 Central). Rev 4: no panel message; the Guild
-# Statistics button on the Info panel (StatsButton) shows them privately.
-STATS_TITLE = C.STATS_TITLE
-STATS_SAVE_EVERY = 120   # message counts are saved with the state every 2 minutes (other counts save at once)
-STATS_TOP = 5
-STATS_KEYS = (  # key, label
-    ("joins", "Server joins"), ("leaves", "Server leaves"), ("approved", "Rank joins (approved requests)"),
-    ("promos", "Promotions"), ("demos", "Demotions"), ("terms", "Terminations"), ("missions", "Missions posted"),
-    ("events", "Events posted"), ("giveaways", "Giveaways started"),
-)
-STATS_DIRTY = [False]
-STATS_LAST = {"save": 0.0}
-
-
-def week_start(now=None):
-    """Unix time of the most recent Monday 00:00 America/Chicago."""
-    from zoneinfo import ZoneInfo
-    tz = ZoneInfo(CENTRAL)
-    t = dt.datetime.fromtimestamp(now if now is not None else time.time(), tz)
-    monday = (t - dt.timedelta(days=t.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
-    return int(monday.replace(tzinfo=None).replace(tzinfo=tz).timestamp())
-
-
-def next_week_start(now=None):
-    from zoneinfo import ZoneInfo
-    tz = ZoneInfo(CENTRAL)
-    start = dt.datetime.fromtimestamp(week_start(now), tz)
-    nxt = (start + dt.timedelta(days=7, hours=3)).replace(hour=0, minute=0, second=0, microsecond=0)
-    return int(nxt.replace(tzinfo=None).replace(tzinfo=tz).timestamp())
-
-
-def stats(now=None):
-    """This week's counters; rolls over (resets) when a new week has started."""
-    st = STATE.get("stats")
-    wk = week_start(now)
-    if not isinstance(st, dict) or st.get("week") != wk:
-        old = st if isinstance(st, dict) else {}
-        st = {"week": wk, "msgs": {}, **{k: 0 for k, _ in STATS_KEYS}}
-        if old.get("week"):
-            st["prev"] = {"week": old["week"], "msgs": sum((old.get("msgs") or {}).values()),
-                          "top": sorted((old.get("msgs") or {}).items(), key=lambda x: -x[1])[:1]}
-        STATE["stats"] = st
-        if old.get("week"):
-            save_state()
-    return st
-
-
-def stat_bump(key, n=1):
-    st = stats()
-    st[key] = st.get(key, 0) + n
-    save_state()
-
-
-def stat_message(uid):
-    st = stats()
-    st["msgs"][str(uid)] = st["msgs"].get(str(uid), 0) + 1
-    STATS_DIRTY[0] = True   # saved by stats_tick (every 2 minutes) instead of on every message
-
-
-def stats_embed(guild, now=None):
-    now = int(now if now is not None else time.time())
-    st = stats(now)
-    top = sorted(st["msgs"].items(), key=lambda x: (-x[1], x[0]))[:STATS_TOP]
-    medals = ["Ⅰ", "Ⅱ", "Ⅲ", "Ⅳ", "Ⅴ"]
-    lines = [f"{medals[i]}. <@{uid}> • {n} message{'' if n == 1 else 's'}" for i, (uid, n) in enumerate(top)]
-    e = embed(STATS_TITLE, f"This week in Mushin, since <t:{st['week']}:F>. Resets every Monday at 12:00 AM "
-              f"Central (<t:{next_week_start(now)}:R>).", "Statistics")
-    e.add_field(name="Most Active Members", value="\n".join(lines) or "No messages yet this week.", inline=False)
-    e.add_field(name="Messages", value=str(sum(st["msgs"].values())), inline=True)
-    e.add_field(name="Active members", value=str(len(st["msgs"])), inline=True)
-    for k, label in STATS_KEYS:
-        e.add_field(name=label, value=str(st.get(k, 0)), inline=True)
-    e.add_field(name="\u200b", value=f"Updated <t:{now}:R>", inline=False)
-    return e
-
-
-async def stats_tick(now=None, force=False):
-    """Every loop: roll the week over on time and save message counts every 2 minutes. Returns True on a reset."""
-    now = now if now is not None else time.time()
-    wk = (STATE.get("stats") or {}).get("week")
-    st = stats(now)   # a new week resets (and saves) here
-    if STATS_DIRTY[0] and (force or now - STATS_LAST["save"] >= STATS_SAVE_EVERY):
-        STATS_DIRTY[0] = False
-        STATS_LAST["save"] = now
-        save_state()
-    return wk is not None and wk != st["week"]
-
-
-def stat_rank_change(before, after):
-    """Promotions, demotions and terminations, from any rank change (the panels or by hand in Discord)."""
-    b, a = top_rank(before), top_rank(after)
-    if b is None or b == a:
-        return None   # no rank before = a join (counted when approved), not a promotion
-    key = "terms" if a is None else "promos" if a.position > b.position else "demos"
-    stat_bump(key)
-    return key
-
-
 # ── the action list: (group order = order shown). req keys match /mushin → Commands (can_use).
 _member = lambda label="Member", desc=None: Field("member", "user", label, desc)
 _reason = Field("reason", "long", "Reason", max_length=500)
@@ -4871,7 +4918,7 @@ ACT_LIST = [
          Field("details", "long", "Details", "Why (optional)", required=False, max_length=1000)], B_DANGER),
     Act("rank", "guild", "Rank", "exec", "Ranks the user in the discord and Roblox group. Usually used for "
         "promotions and demotions.", run_rank,
-        [_member(), Field("rank", "choice", "New rank", choices=[(n, n) for n in RANK_IDS])]),
+        [_member(), Field("rank", "choice", "New rank", choices=[(RANK_RENAMES.get(n, n), n) for n in RANK_IDS])]),
     Act("role", "guild", "Role", "exec", "Gives the user a role with a reason. Usually used for mastery and custom "
         "roles.", run_role, [_member(), Field("role", "role", "Role"), Field("reason", "long", "Reason",
                                                                             "Kept in the logs", max_length=500)]),
@@ -4922,6 +4969,21 @@ ACT_LIST = [
         run_district_add, [_member()], B_PRIMARY, pick=pick_district),
     Act("district_remove", "district", "Remove Member", "dmanage", "Removes a member from a district.",
         run_district_remove, [_member()], pick=pick_district),
+    Act("district_add_rank", "district", "Add Rank", "dmanage", "Adds a district rank, up to five per district.",
+        district_extension("add_rank"), [Field("name", "text", "Rank name", max_length=45)], pick=pick_district),
+    Act("district_remove_rank", "district", "Remove Rank", "dmanage", "Removes a rank created in this district.",
+        district_extension("remove_rank"), [Field("name", "text", "Rank name", max_length=45),
+        Field("confirm", "text", "Type DELETE", max_length=6)], pick=pick_district),
+    Act("district_promote", "district", "Promote", "dmanage", "Moves a member up one district rank.",
+        district_extension("promote"), [_member()], pick=pick_district),
+    Act("district_demote", "district", "Demote", "dmanage", "Moves a member down one district rank.",
+        district_extension("demote"), [_member()], pick=pick_district),
+    Act("district_add_channel", "district", "Add Channel", "dmanage", "Adds a text or voice channel, up to ten per district.",
+        district_extension("add_channel"), [Field("name", "text", "Channel name", max_length=45),
+        Field("type", "choice", "Channel type", choices=[("Text", "text"), ("Voice", "voice")])], pick=pick_district),
+    Act("district_remove_channel", "district", "Remove Channel", "dmanage", "Removes an extra channel from the district.",
+        district_extension("remove_channel"), [Field("channel", "district_channel", "District channel"),
+        Field("confirm", "text", "Type DELETE", max_length=6)], pick=pick_district),
     Act("district_info", "district", "Info", "member", "Shows a district: Shogun, members and channels.",
         run_district_info, pick=pick_district),
     Act("district_list", "district", "List", "member", "Lists every district.", run_district_list),
@@ -4960,10 +5022,13 @@ ACT_LIST = [
          title=f"AutoMod • {AUTOMOD_NAMES[k]}") for k in AUTOMOD_DEFAULTS]
 ACTIONS = {a.key: a for a in ACT_LIST}
 PANELS = {  # command: (title, what it holds)
-    "admin": ("Mushin's Admin • 管", "Moderation. Pick an action; each opens a short private form."),
+    "admin": ("Mushin's Administration • 管", "Mushin’s administration keeps the server safe and in order. "
+              "Mushin Moderators and Mushin Administrators use these tools to moderate members and channels."),
     "guild": ("Mushin's Guild • 組", "Missions, bounties, ranks, roles, contracts and terminations."),
-    "events": ("Mushin's Events • 祭", "Events and giveaways in 祭・events."),
-    "booster": ("Mushin's Divine Perks • 神", f"Perks for {BOOSTER_ROLE} (server boosters) and Quorum+."),
+    "events": ("Mushin's Events • 祭", "Mushin’s events bring members together for game nights, raids, trainings "
+               "and giveaways. Every event and giveaway is posted in <#1571648368839491674>."),
+    "booster": ("Mushin's Divine Perks • 神", "Divine Generals are the members who boost the Mushin Empire. "
+                "Boosting unlocks the perks below."),
     "district": ("Mushin's Districts • 区", "Mushin's districts, each led by its Shogun."),
     "mushin": ("Mushin • 無心", "Your Mushin card, mastery roles, commands, the wiki and Roblox verification."),
 }
@@ -4973,13 +5038,14 @@ PANELS = {  # command: (title, what it holds)
 COMMAND_HELP = tuple((f"/{a.group} → {a.label}", a.req, a.desc) for g_ in ("mushin", "district", "booster", "events",
                                                                           "guild", "admin")
                      for a in ACT_LIST if a.group == g_) + (
-    ("/support sos", "member", "Calls Mushin for backup. Pings Buster Call in the support channel."),
-    ("/support asos", "rep", "Calls Mushin for backup as an ally. Pings Buster Call in the representatives channel."),
+    ("/support", "all", "Shows the support panel."),
 )
 
 
 def panel_actions(member, group):
-    return [a for a in ACT_LIST if a.group == group and act_allowed(member, a)]
+    groups = ("mushin", "guild") if group == "mushin" else (group,)
+    return [a for a in ACT_LIST if a.group in groups and a.key not in {"commands", "district_info", "district_list"}
+            and act_allowed(member, a)]
 
 
 def panel_colour(guild, group):
@@ -4988,21 +5054,126 @@ def panel_colour(guild, group):
 
 
 def act_style(a):
-    """Discord buttons only come in blurple, grey, green and red, so each panel uses the nearest one:
-    /admin red (Joshua's ask); /booster blurple (nearest to Divine General's pink #F47FFF); elsewhere the action's
-    own style, blurple by default (nearest to the Mushin hue #7158EB)."""
-    if a.group == "admin":
-        return discord.ButtonStyle.danger
-    if a.group == "booster":
-        return discord.ButtonStyle.primary
-    return a.style
+    """Panel actions are blurple, except the red /admin controls."""
+    return discord.ButtonStyle.danger if a.group == "admin" else discord.ButtonStyle.primary
+
+
+PANEL_DIVIDER = "━━━━━━━━━━━━━━━━━━━━━━━━"
+MUSHIN_ADMIN_TITLE = "[+] Mushin Administrator"
+DIRECTORY_CHANNELS = (
+    ("申", CH["apply"], "Apply to join Mushin as a {page}"),
+    ("報", CH["info"], "Learn about Mushin and Rell Seas"),
+    ("告", CH["announcements"], "Announcements for the Mushin Empire"),
+    ("規", CH["rules"], "Read the rules and guidelines"),
+    ("集", CH["lounge"], "Community chat for all players"),
+)
+TOOLS_LABELS = {"mushin": "Mushin Management", "district": "District Management",
+                "booster": "Divine Abilities", "admin": "Server Management",
+                "events": "Event Configuration"}
+PANEL_SIGILS = {"mushin": "無", "district": "区", "booster": "神", "admin": "管", "events": "祭"}
+
+
+def panel_section(title, lines):
+    """A bold section label stays subordinate to Discord's native embed title."""
+    body = "\n".join(lines)
+    return f"**{title}**\n{body}" if title else body
+
+
+def panel_sections(intro, *sections):
+    return f"\n\n{PANEL_DIVIDER}\n\n".join([intro, *(s for s in sections if s)])
+
+
+def mushin_directory(guild):
+    admin = role(guild, MUSHIN_ADMIN_TITLE)
+    stewards = []
+    for m in getattr(admin, "members", ()):
+        r = top_rank(m)
+        stewards.append(f"管 • {m.mention}" + (f" » {r.mention}" if r else ""))
+    page = rank_role(guild, "Associate")
+    links = [f"{sigil} • <#{cid}> » {label.format(page=page.mention if page else '@Page')}"
+             for sigil, cid, label in DIRECTORY_CHANNELS]
+    intro = (f"*“{C.MOTTO}”*\n\nWelcome to the Mushin Empire Directory. Here you’ll find the administrators "
+             "and important channels you need. If you need assistance, contact a member of Mushin’s Administration.")
+    return panel_sections(intro, panel_section("MUSHIN’S ADMINISTRATION",
+                                              stewards or ["No administrators are listed."]),
+                          panel_section("MUSHIN’S DIRECTORY", links))
 
 
 def panel_embed(member, group):
+    if group == "mushin":
+        return embed("Mushin's Empire Directory • 無", mushin_directory(member.guild), "Directory", C.BLUE)
     title, blurb = PANELS[group]
-    acts = panel_actions(member, group)
-    lines = [f"• **{a.label}** [{req_label(member.guild, a.req)}]\n{a.desc}" for a in acts]
-    return embed(title, blurb + "\n\n" + "\n\n".join(lines), "Commands", panel_colour(member.guild, group))
+    if group == "district":
+        blurb = ("Districts are the divisions of the Mushin Empire. Use the roster to see who leads each district "
+                 "and where each member serves; Shoguns lead their own districts on expeditions.")
+        districts = []
+        for d in sorted(STATE["districts"].values(), key=lambda d: d["name"].casefold()):
+            sid = d.get("shogun")
+            people = sorted(district_members(member.guild, d), key=lambda m: m.display_name.casefold())
+            lines = [f"将 • <@{sid}> » Shogun" if sid else "将 • Unassigned"]
+            lines.extend(f"階 • {m.mention}" for m in people if m.id != sid)
+            count = len({m.id for m in people} | ({sid} if sid else set()))
+            districts.append(panel_section(f"{d['name'].upper()} DISTRICT · {count} MEMBER{'S' if count != 1 else ''}", lines))
+        blurb = panel_sections(blurb, *(districts or ["No districts yet."]))
+    elif group == "booster":
+        divine = role(member.guild, BOOSTER_ROLE)
+        dm = divine.mention if divine else BOOSTER_ROLE
+        blurb = panel_sections(f"Thank you for supporting the Mushin Empire. Members who boost the server receive "
+                               f"{dm} and unlock a personal voice channel, a custom role and extra chances in giveaways.",
+            "\n\n".join((
+                "声 • **Personal Voice Chat**\nOpen your own voice channel with the 神・ prefix and a name you choose.",
+                "役 • **Custom Role**\nPick the name and colour of your own Discord role.",
+                f"贈 • **Divine General Giveaways**\nEnter giveaways reserved for members with {dm}.",
+                "倍 • **Double Giveaway Entries**\nGet two entries when you enter a normal giveaway.",
+            )))
+    elif group == "admin":
+        title = "Mushin's Administration • 管"
+        a = role(member.guild, MUSHIN_ADMIN_TITLE)
+        m = role(member.guild, "[+] Mushin Moderator")
+        blurb = panel_sections(
+            "Welcome to Mushin’s Administration. This panel shows who handles member conduct and channel moderation; "
+            "these roles grant bot tools only, not Discord permissions.",
+            f"管 • {a.mention if a else MUSHIN_ADMIN_TITLE}\nHandles bans and appeals, removes batches of messages, and keeps recurring notices visible."
+            f"\n\n監 • {m.mention if m else '[+] Mushin Moderator'}\nIssues warnings and timeouts, handles kicks, and manages slowmode and channel locks.")
+    elif group == "events":
+        title = "Mushin's Events • 祭"
+        ec = role(member.guild, "[-] Events Coordinator")
+        blurb = panel_sections(
+            "Welcome to Mushin’s Events. Find out when the Empire is gathering for raids, training, game nights "
+            f"and giveaways; every event and giveaway is posted in <#{CH['events']}>.",
+            "祭 • **Event**\nCheck the event post for the start time and details before you join a raid, training session or game night."
+            "\n\n贈 • **Giveaway**\nPress **Enter** on a giveaway post to join the draw."
+            +(f"\n\nIf you want to contribute to an event or giveaway, contact an {ec.mention}." if ec else ""))
+    return embed(title, blurb[:4096], "Commands", RED if group == "admin" else panel_colour(member.guild, group))
+
+
+def tools_embed(member, group, actions):
+    title = panel_embed(member, group).title.split(" • ", 1)[0]
+    label, sigil = TOOLS_LABELS[group], PANEL_SIGILS[group]
+    blocks = [f"**{sigil} • {a.label}**\n{a.desc}" for a in actions]
+    desc = panel_sections("Choose a tool to open it.", panel_section(label.upper(), ["\n\n".join(blocks)]))
+    return embed(f"{title} » Mushin's {label} • {sigil}", desc[:4096], "Commands",
+                 RED if group == "admin" else panel_colour(member.guild, group))
+
+
+class ToolsEntryView(discord.ui.View):
+    def __init__(self, user_id, group):
+        super().__init__(timeout=900)
+        self.user_id, self.group = user_id, group
+        button = discord.ui.Button(label=TOOLS_LABELS[group],
+                                   style=discord.ButtonStyle.danger if group == "admin" else discord.ButtonStyle.primary)
+        button.callback = self.open_tools
+        self.add_item(button)
+
+    async def open_tools(self, inter):
+        if inter.user.id != self.user_id:
+            return await inter.response.send_message("Run the command to open your own tools.", ephemeral=True)
+        actions = panel_actions(inter.user, self.group)
+        if not actions:
+            return await open_panel(inter, self.group)
+        await inter.response.send_message(embed=tools_embed(inter.user, self.group, actions),
+                                          view=panel_view(inter.user, self.group), ephemeral=True,
+                                          allowed_mentions=NO_PINGS)
 
 
 class ActionButton(discord.ui.DynamicItem[discord.ui.Button], template=r"mushin:act:(?P<key>[a-z_]+)"):
@@ -5021,7 +5192,7 @@ class ActionButton(discord.ui.DynamicItem[discord.ui.Button], template=r"mushin:
         if a is None or a.group == "_":
             return await inter.response.send_message("That action no longer exists.", ephemeral=True)
         if not act_allowed(inter.user, a):
-            return await inter.response.send_message("You can't use this.", ephemeral=True)
+            return await open_panel(inter, "mushin" if a.group=="guild" else a.group)
         if a.pick is not None:
             return await a.pick(inter, a)
         if a.fields:
@@ -5037,26 +5208,17 @@ def panel_view(member, group):
 
 
 async def open_panel(inter, group):
-    if not panel_actions(inter.user, group):
-        msg = {"booster": PERK_DENIED}.get(group, "There's nothing here you can use.")
-        return await inter.response.send_message(msg, ephemeral=True)
-    await inter.response.send_message(embed=panel_embed(inter.user, group), view=panel_view(inter.user, group),
-                                      ephemeral=True, allowed_mentions=NO_PINGS)
+    actions = panel_actions(inter.user, group)
+    kwargs = {"view": ToolsEntryView(inter.user.id, group)} if actions else {}
+    await inter.response.send_message(embed=panel_embed(inter.user, group), ephemeral=True,
+                                      allowed_mentions=NO_PINGS, **kwargs)
 
 
-@staff_gate("trustee")
 @bot.tree.command(name="admin", description="Moderation: warn, timeout, kick, ban, purge, slowmode, lock, sticky, audit, AutoMod")
 async def admin_panel(inter: discord.Interaction):
     await open_panel(inter, "admin")
 
 
-@staff_gate("trustee")
-@bot.tree.command(name="guild", description="Missions, bounties, ranks, roles, contracts and terminations")
-async def guild_panel(inter: discord.Interaction):
-    await open_panel(inter, "guild")
-
-
-@staff_gate("event")
 @bot.tree.command(name="events", description="Announce events and run giveaways")
 async def events_panel(inter: discord.Interaction):
     await open_panel(inter, "events")
@@ -5150,8 +5312,6 @@ async def on_message(msg: discord.Message, edited=False):
         schedule_sticky(msg.channel)
     if msg.webhook_id and msg.channel.id == CH["rell_updates"]:
         return await rell_ping(msg)
-    if not edited and not msg.author.bot and not msg.webhook_id:
-        stat_message(msg.author.id)  # v1.5 revision 2: Guild Statistics (most active members)
     if msg.author.bot or is_staff(msg.author):
         return
     text = msg.content or ""
@@ -5211,8 +5371,6 @@ async def on_member_join(m: discord.Member):
         return
     now = time.time()
     joins.append(now)
-    if not m.bot:
-        stat_bump("joins")  # v1.5 revision 2: Guild Statistics
     recent_joins = [t for t in joins if now - t <= JOIN_RAID_SECS]
     if len(recent_joins) >= JOIN_RAID_N:
         q = role(m.guild, "Quorum")
@@ -5229,7 +5387,7 @@ async def on_member_join(m: discord.Member):
                     ("Members now", str(m.guild.member_count or "?"))]))
     c = chan(m.guild, "welcome")
     if c:
-        f = discord.File(os.path.join(HERE, WELCOME_BANNER), filename=WELCOME_BANNER)
+        f = discord.File(os.path.join(HERE, "assets", WELCOME_BANNER), filename=WELCOME_BANNER)
         await c.send(content=m.mention, embed=welcome_embed(m.guild), file=f,
                      allowed_mentions=discord.AllowedMentions(users=[m], roles=False, everyone=False))
 
@@ -5245,8 +5403,6 @@ async def on_member_remove(m: discord.Member):
         fields.append(("Joined", f"<t:{int(m.joined_at.timestamp())}:R>"))
     fields.append(("Roles", ", ".join(roles)[:1024] or "none"))
     qlog(log_embed("Member left", None, GREY, fields))
-    if not m.bot:
-        stat_bump("leaves")  # v1.5 revision 2: Guild Statistics
     try:  # v1.5: their custom role goes; a district they led needs a new Shogun
         await sync_custom_role(m.guild, m.id, left=True)
         await district_member_left(m.guild, m.id)
@@ -5895,10 +6051,11 @@ _started = False
 
 @bot.event
 async def setup_hook():
-    bot.add_dynamic_items(RuleButton, RoleCatButton, RoleSelect, InfoButton, StatsButton, EntryButton, BoardSelect,
+    bot.add_dynamic_items(RuleButton, RoleCatButton, RoleSelect, InfoButton, EntryButton, BoardSelect,
                           BoardPageButton, GiveawayButton, ContractAgreementButton, ApplicationButton, ActionButton)
     bot.add_view(MissionView())
     bot.add_view(SupportView())
+    bot.add_view(BackupAlertView())
     bot.add_view(EventView())
     bot.add_view(AckView())
     bot.add_view(JoinView())
